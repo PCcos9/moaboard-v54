@@ -1,31 +1,31 @@
-import { StyleSheet } from 'react-native';
+// 보드 탐색 화면 (스켈레톤)
+import React from 'react';
+import { SafeAreaView, StyleSheet, Text, View } from 'react-native';
+import { colors, spacing } from '@/constants/theme';
 
-import EditScreenInfo from '@/components/EditScreenInfo';
-import { Text, View } from '@/components/Themed';
-
-export default function TabTwoScreen() {
+export default function BoardsScreen() {
   return (
-    <View style={styles.container}>
-      <Text style={styles.title}>Tab Two</Text>
-      <View style={styles.separator} lightColor="#eee" darkColor="rgba(255,255,255,0.1)" />
-      <EditScreenInfo path="app/(tabs)/two.tsx" />
-    </View>
+    <SafeAreaView style={styles.safeArea}>
+      <View style={styles.header}>
+        <Text style={styles.title}>보드</Text>
+      </View>
+      <View style={styles.empty}>
+        <Text style={styles.emptyText}>공유된 보드를 탐색해보세요</Text>
+      </View>
+    </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
+  safeArea: { flex: 1, backgroundColor: colors.bgSoft },
+  header: {
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+    backgroundColor: colors.white,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.grayLine,
   },
-  title: {
-    fontSize: 20,
-    fontWeight: 'bold',
-  },
-  separator: {
-    marginVertical: 30,
-    height: 1,
-    width: '80%',
-  },
+  title: { fontSize: 20, fontWeight: '700', color: colors.textDark },
+  empty: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  emptyText: { fontSize: 15, color: colors.textLight },
 });
