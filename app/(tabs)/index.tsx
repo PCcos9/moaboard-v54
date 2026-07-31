@@ -1,6 +1,7 @@
-// 홈 화면 — AsyncStorage에서 보드 목록 로드
+// 홈 화면 — 그룹 스위처 + 현재 그룹의 보드 목록 (Supabase)
 import React, { useCallback, useState } from 'react';
 import {
+  Modal,
   Pressable,
   SafeAreaView,
   ScrollView,
@@ -12,7 +13,48 @@ import { router } from 'expo-router';
 import { useFocusEffect } from '@react-navigation/native';
 import FontAwesome from '@expo/vector-icons/FontAwesome';
 import { colors, radius, spacing } from '@/constants/theme';
-import { type BoardMeta, loadBoardList } from '@/utils/storage';
+import { supabase } from '@/lib/supabase';
+import { type BoardMeta, formatDateLabel } from '@/utils/storage';
+
+type BoardRow = { id: string; title: string; board_date: string | null; created_at: string };
+type GroupOption = { id: string; name: string };
+
+// group_members로 내가 속한 group_id들을 찾고, groups에서 이름을 가져온다
+async function loadMyGroups(): Promise<GroupOption[]> {
+  const { data: sessionData } = await supabase.auth.getSession();
+  const userId = sessionData.session?.user.id;
+  if (!userId) return [];
+
+  const { data: memberships } = await supabase
+    .from('group_members')
+    .select('group_id')
+    .eq('user_id', userId);
+
+  const groupIds = (memberships ?? []).map((m) => m.group_id as string);
+  if (groupIds.length === 0) return [];
+
+  const { data, error } = await supabase.from('groups').select('id, name').in('id', groupIds);
+  if (error || !data) return [];
+  return data as GroupOption[];
+}
+
+// 현재 선택된 그룹의 boards만 불러온다
+async function loadGroupBoards(groupId: string): Promise<BoardMeta[]> {
+  const { data, error } = await supabase
+    .from('boards')
+    .select('id, title, board_date, created_at')
+    .eq('group_id', groupId);
+
+  if (error || !data) return [];
+
+  return (data as BoardRow[])
+    .sort((a, b) => (b.board_date ?? b.created_at).localeCompare(a.board_date ?? a.created_at))
+    .map((b) => ({
+      id: b.id,
+      title: b.title,
+      updatedAt: formatDateLabel(b.board_date ?? b.created_at),
+    }));
+}
 
 // ── 카드 표시용 스타일 프리셋 (저장 보드에 순환 적용) ────────
 const CARD_STYLES = [
@@ -83,8 +125,8 @@ function BoardCard({
   );
 }
 
-// ── 빈 상태 화면 ───────────────────────────────────────────────
-function EmptyState({ onAdd }: { onAdd: () => void }) {
+// ── 보드 없음(그룹은 있음) ───────────────────────────────────────
+function EmptyBoardState({ onAdd }: { onAdd: () => void }) {
   return (
     <View style={styles.emptyWrap}>
       <View style={styles.mascotOuter}>
@@ -105,26 +147,95 @@ function EmptyState({ onAdd }: { onAdd: () => void }) {
   );
 }
 
+// ── 그룹 없음 ─────────────────────────────────────────────────
+function NoGroupState({ onCreate, onJoin }: { onCreate: () => void; onJoin: () => void }) {
+  return (
+    <View style={styles.emptyWrap}>
+      <View style={styles.mascotOuter}>
+        <View style={styles.mascotInner}>
+          <Text style={styles.mascotEmoji}>👋</Text>
+        </View>
+      </View>
+      <Text style={styles.emptyTitle}>아직 속한 그룹이 없어요</Text>
+      <Text style={styles.emptySubtitle}>그룹을 만들거나{'\n'}초대 코드로 참여해보세요</Text>
+      <Pressable style={styles.addBtn} onPress={onCreate}>
+        <FontAwesome name="plus" size={14} color={colors.white} />
+        <Text style={styles.addBtnText}>그룹 만들기</Text>
+      </Pressable>
+      <Pressable style={styles.secondaryBtn} onPress={onJoin}>
+        <FontAwesome name="sign-in" size={14} color={colors.primary} />
+        <Text style={styles.secondaryBtnText}>초대 코드로 참여</Text>
+      </Pressable>
+    </View>
+  );
+}
+
 // ── 메인 화면 ──────────────────────────────────────────────────
 export default function HomeScreen() {
+  const [groups, setGroups] = useState<GroupOption[]>([]);
+  const [currentGroupId, setCurrentGroupId] = useState<string | null>(null);
   const [boards, setBoards] = useState<BoardMeta[]>([]);
+  const [switcherOpen, setSwitcherOpen] = useState(false);
 
-  // 화면에 포커스될 때마다 목록 새로 로드 (편집 후 돌아와도 반영)
+  // 화면에 포커스될 때마다 내 그룹 목록 새로 로드 (그룹 생성/참여 후 돌아와도 반영)
   useFocusEffect(
     useCallback(() => {
-      loadBoardList().then(setBoards);
+      loadMyGroups().then((myGroups) => {
+        setGroups(myGroups);
+        setCurrentGroupId((prev) => {
+          if (prev && myGroups.some((g) => g.id === prev)) return prev;
+          return myGroups[0]?.id ?? null;
+        });
+      });
     }, []),
   );
 
+  // 선택된 그룹이 바뀔 때마다 그 그룹의 보드 목록 로드
+  useFocusEffect(
+    useCallback(() => {
+      if (!currentGroupId) {
+        setBoards([]);
+        return;
+      }
+      loadGroupBoards(currentGroupId).then(setBoards);
+    }, [currentGroupId]),
+  );
+
+  const currentGroup = groups.find((g) => g.id === currentGroupId) ?? null;
+
   function goNewBoard() {
-    router.push('/create-board');
+    if (!currentGroupId) {
+      router.push('/create-group');
+      return;
+    }
+    router.push({ pathname: '/create-board', params: { groupId: currentGroupId } });
+  }
+
+  function selectGroup(id: string) {
+    setCurrentGroupId(id);
+    setSwitcherOpen(false);
+  }
+
+  function goCreateGroup() {
+    setSwitcherOpen(false);
+    router.push('/create-group');
+  }
+
+  function goJoinGroup() {
+    setSwitcherOpen(false);
+    router.push('/join-group');
   }
 
   return (
     <SafeAreaView style={styles.safeArea}>
-      {/* ── 상단 헤더 ─────────────────────────────────────── */}
+      {/* ── 상단 헤더 (그룹 스위처) ───────────────────────── */}
       <View style={styles.header}>
-        <Text style={styles.logo}>모아보드</Text>
+        <Pressable style={styles.groupSwitcher} onPress={() => setSwitcherOpen(true)}>
+          <Text style={styles.logo} numberOfLines={1}>
+            {currentGroup ? currentGroup.name : '모아보드'}
+          </Text>
+          <FontAwesome name="chevron-down" size={13} color={colors.textSub} style={styles.switcherChevron} />
+        </Pressable>
         <View style={styles.headerRight}>
           <Pressable style={styles.headerIconBtn}>
             <FontAwesome name="bell-o" size={20} color={colors.textDark} />
@@ -136,8 +247,10 @@ export default function HomeScreen() {
       </View>
 
       {/* ── 콘텐츠 ───────────────────────────────────────── */}
-      {boards.length === 0 ? (
-        <EmptyState onAdd={goNewBoard} />
+      {groups.length === 0 ? (
+        <NoGroupState onCreate={goCreateGroup} onJoin={goJoinGroup} />
+      ) : boards.length === 0 ? (
+        <EmptyBoardState onAdd={goNewBoard} />
       ) : (
         <ScrollView
           contentContainerStyle={styles.scrollContent}
@@ -165,6 +278,41 @@ export default function HomeScreen() {
           </Pressable>
         </ScrollView>
       )}
+
+      {/* ── 그룹 스위처 모달 ─────────────────────────────── */}
+      <Modal
+        visible={switcherOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSwitcherOpen(false)}
+      >
+        <Pressable style={styles.modalBackdrop} onPress={() => setSwitcherOpen(false)} />
+        <SafeAreaView style={styles.modalSheetWrap} pointerEvents="box-none">
+          <View style={styles.modalSheet}>
+            <Text style={styles.modalTitle}>내 그룹</Text>
+            <ScrollView style={styles.modalGroupList}>
+              {groups.map((g) => (
+                <Pressable key={g.id} style={styles.groupRow} onPress={() => selectGroup(g.id)}>
+                  <Text style={styles.groupRowText} numberOfLines={1}>{g.name}</Text>
+                  {g.id === currentGroupId && (
+                    <FontAwesome name="check" size={14} color={colors.primary} />
+                  )}
+                </Pressable>
+              ))}
+            </ScrollView>
+            <View style={styles.modalActions}>
+              <Pressable style={styles.modalActionBtn} onPress={goCreateGroup}>
+                <FontAwesome name="plus" size={13} color={colors.primary} />
+                <Text style={styles.modalActionText}>그룹 만들기</Text>
+              </Pressable>
+              <Pressable style={styles.modalActionBtn} onPress={goJoinGroup}>
+                <FontAwesome name="sign-in" size={13} color={colors.primary} />
+                <Text style={styles.modalActionText}>초대 코드로 참여</Text>
+              </Pressable>
+            </View>
+          </View>
+        </SafeAreaView>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -178,7 +326,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.lg, paddingVertical: spacing.md,
     backgroundColor: colors.bgSoft,
   },
-  logo: { fontFamily: 'Jua_400Regular', fontSize: 28, color: colors.primary, letterSpacing: 0 },
+  groupSwitcher: { flexDirection: 'row', alignItems: 'center', flexShrink: 1, paddingVertical: spacing.xs },
+  logo: { fontFamily: 'Jua_400Regular', fontSize: 26, color: colors.primary, letterSpacing: 0, flexShrink: 1 },
+  switcherChevron: { marginLeft: spacing.xs },
   headerRight: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
   headerIconBtn: { padding: spacing.xs + 2 },
   avatarBtn: {
@@ -216,6 +366,14 @@ const styles = StyleSheet.create({
   },
   addBtnText: { fontSize: 15, fontWeight: '600', color: colors.white },
 
+  secondaryBtn: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
+    gap: spacing.sm, backgroundColor: 'transparent',
+    borderRadius: radius.full, borderWidth: 1.5, borderColor: colors.primary,
+    paddingVertical: spacing.md + 2, paddingHorizontal: spacing.xl,
+  },
+  secondaryBtnText: { fontSize: 15, fontWeight: '600', color: colors.primary },
+
   emptyWrap: {
     flex: 1, alignItems: 'center', justifyContent: 'center',
     paddingHorizontal: spacing.xl, gap: spacing.md,
@@ -226,4 +384,39 @@ const styles = StyleSheet.create({
   decoCircle: { position: 'absolute', width: 14, height: 14, borderRadius: 7 },
   emptyTitle: { fontSize: 18, fontWeight: '700', color: colors.textDark, textAlign: 'center' },
   emptySubtitle: { fontSize: 14, color: colors.textSub, textAlign: 'center', lineHeight: 20, marginBottom: spacing.sm },
+
+  /* 그룹 스위처 모달 */
+  modalBackdrop: {
+    position: 'absolute', top: 0, left: 0, right: 0, bottom: 0,
+    backgroundColor: 'rgba(0,0,0,0.35)',
+  },
+  modalSheetWrap: { flex: 1, justifyContent: 'flex-start' },
+  modalSheet: {
+    marginTop: 72,
+    marginHorizontal: spacing.lg,
+    backgroundColor: colors.white,
+    borderRadius: radius.lg,
+    padding: spacing.lg,
+    gap: spacing.sm,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.15,
+    shadowRadius: 12,
+    elevation: 6,
+  },
+  modalTitle: { fontSize: 15, fontWeight: '700', color: colors.textDark, marginBottom: spacing.xs },
+  modalGroupList: { maxHeight: 240 },
+  groupRow: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+    paddingVertical: spacing.sm + 2,
+    borderBottomWidth: 1, borderBottomColor: colors.grayLine,
+  },
+  groupRowText: { fontSize: 15, color: colors.textDark, flexShrink: 1, marginRight: spacing.sm },
+  modalActions: { flexDirection: 'row', gap: spacing.sm, marginTop: spacing.sm },
+  modalActionBtn: {
+    flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
+    gap: spacing.xs, paddingVertical: spacing.sm + 2,
+    borderRadius: radius.md, borderWidth: 1.5, borderColor: colors.primary,
+  },
+  modalActionText: { fontSize: 13, fontWeight: '600', color: colors.primary },
 });

@@ -15,6 +15,7 @@ import { router } from 'expo-router';
 import FontAwesome from '@expo/vector-icons/FontAwesome';
 import { colors, radius, spacing } from '@/constants/theme';
 import { supabase } from '@/lib/supabase';
+import { ensureProfile } from '@/lib/profile';
 
 export default function SignupScreen() {
   const [email, setEmail] = useState('');
@@ -41,6 +42,10 @@ export default function SignupScreen() {
     if (error) {
       setErrorMsg(error.message);
       return;
+    }
+
+    if (data.user) {
+      await ensureProfile(data.user.id);
     }
 
     if (data.session) {

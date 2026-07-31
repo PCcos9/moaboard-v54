@@ -43,6 +43,8 @@ export default function RootLayout() {
       <Stack.Screen name="signup" options={{ headerShown: false }} />
       <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
       <Stack.Screen name="create-board" options={{ headerShown: false }} />
+      <Stack.Screen name="create-group" options={{ headerShown: false }} />
+      <Stack.Screen name="join-group" options={{ headerShown: false }} />
       <Stack.Screen name="board/[id]" options={{ headerShown: false }} />
     </Stack>
   );

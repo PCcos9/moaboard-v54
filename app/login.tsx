@@ -15,6 +15,7 @@ import { router } from 'expo-router';
 import FontAwesome from '@expo/vector-icons/FontAwesome';
 import { colors, radius, spacing } from '@/constants/theme';
 import { supabase } from '@/lib/supabase';
+import { ensureProfile } from '@/lib/profile';
 
 export default function LoginScreen() {
   const [email, setEmail] = useState('');
@@ -30,7 +31,7 @@ export default function LoginScreen() {
 
     setErrorMsg(null);
     setLoading(true);
-    const { error } = await supabase.auth.signInWithPassword({
+    const { data, error } = await supabase.auth.signInWithPassword({
       email: email.trim(),
       password,
     });
@@ -41,6 +42,7 @@ export default function LoginScreen() {
       return;
     }
 
+    await ensureProfile(data.user.id);
     router.replace('/(tabs)');
   }
 

@@ -13,13 +13,9 @@ import type { SkPath } from '@shopify/react-native-skia';
 import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler';
 import FontAwesome from '@expo/vector-icons/FontAwesome';
 import { colors, radius, spacing } from '@/constants/theme';
-import {
-  type StrokeData,
-  loadStrokes,
-  saveStrokes,
-  upsertBoardMeta,
-  todayLabel,
-} from '@/utils/storage';
+import { supabase } from '@/lib/supabase';
+import { insertStrokeItem, deleteBoardItem, loadStrokeItems } from '@/lib/boardItems';
+import { type StrokeData, todayLabel, todayISODate } from '@/utils/storage';
 
 // ── 색상 팔레트 ───────────────────────────────────────────────
 const PALETTE = [
@@ -51,6 +47,9 @@ function strokeToSkPath(stroke: StrokeData): SkPath {
 
 type Tool = 'select' | 'brush' | 'eraser' | 'text' | 'sticker' | 'shape';
 
+// 화면에 그려진 획 하나 + 그 획의 board_items 행 id (아직 insert 중이면 null)
+type StrokeEntry = { tempId: string; stroke: StrokeData; itemId: string | null };
+
 // ── 왼쪽 툴바 버튼 ───────────────────────────────────────────
 function ToolBtn({
   icon, active, onPress,
@@ -80,11 +79,18 @@ export default function BoardEditorScreen() {
     : `보드 · ${resolvedId.slice(-6)}`;
 
   // ── 드로잉 상태 ───────────────────────────────────────────
-  // strokes: JSON 직렬화 가능한 좌표 배열 (SkPath 대신)
-  const [strokes, setStrokes] = useState<StrokeData[]>([]);
+  const [strokeEntries, setStrokeEntries] = useState<StrokeEntry[]>([]);
   const [activePath, setActivePath] = useState<SkPath | null>(null);
   // 현재 획의 좌표를 ref로 수집 (리렌더 불필요)
   const activePointsRef = useRef<{ x: number; y: number }[]>([]);
+
+  // 현재 로그인한 유저 id (board_items.author_id로 씀, realtime에서 내 것 걸러내는 데도 씀)
+  const authorIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    supabase.auth.getSession().then(({ data }) => {
+      authorIdRef.current = data.session?.user.id ?? null;
+    });
+  }, []);
 
   // ── 브러시 설정 ───────────────────────────────────────────
   const [tool, setTool] = useState<Tool>('brush');
@@ -94,20 +100,67 @@ export default function BoardEditorScreen() {
   // ── 저장 상태 ─────────────────────────────────────────────
   const [saveLabel, setSaveLabel] = useState<'저장' | '저장 중...' | '저장됨 ✓'>('저장');
 
-  // ── 렌더링용 SkPath (strokes가 바뀔 때만 재계산) ──────────
+  // ── 렌더링용 SkPath (strokeEntries가 바뀔 때만 재계산) ──────
   const renderedStrokes = useMemo(
-    () => strokes.map((s) => ({ skPath: strokeToSkPath(s), color: s.color, size: s.size })),
-    [strokes],
+    () => strokeEntries.map((e) => ({
+      skPath: strokeToSkPath(e.stroke),
+      color: e.stroke.color,
+      size: e.stroke.size,
+    })),
+    [strokeEntries],
   );
 
   const gridPath = useMemo(() => buildGridPath(), []);
 
-  // ── 마운트 시 저장된 획 불러오기 ────────────────────────────
+  // ── 마운트 시 board_items(type='stroke')에서 획 불러오기 ────
   useEffect(() => {
     if (id === 'new') return; // 새 보드는 불러올 데이터 없음
-    loadStrokes(resolvedId).then((loaded) => {
-      if (loaded.length > 0) setStrokes(loaded);
+    loadStrokeItems(resolvedId).then((items) => {
+      if (items.length > 0) {
+        setStrokeEntries(items.map((it) => ({ tempId: it.id, stroke: it.data, itemId: it.id })));
+      }
     });
+  }, [resolvedId]);
+
+  // ── board_items 실시간 구독 (다른 사람이 그리거나 지운 것을 반영) ──
+  useEffect(() => {
+    if (id === 'new') return; // 실제 보드가 아니면 구독할 board_id가 없음
+
+    const channel = supabase
+      .channel(`board-items-${resolvedId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'board_items',
+          filter: `board_id=eq.${resolvedId}`,
+        },
+        (payload) => {
+          const row = payload.new as { id: string; type: string; author_id: string; data: StrokeData };
+          if (row.type !== 'stroke') return;
+          if (row.author_id === authorIdRef.current) return; // 내가 그린 건 이미 로컬에 렌더돼 있음
+          setStrokeEntries((prev) => [...prev, { tempId: row.id, stroke: row.data, itemId: row.id }]);
+        },
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: 'DELETE',
+          schema: 'public',
+          table: 'board_items',
+          filter: `board_id=eq.${resolvedId}`,
+        },
+        (payload) => {
+          const row = payload.old as { id: string };
+          setStrokeEntries((prev) => prev.filter((e) => e.itemId !== row.id));
+        },
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
   }, [resolvedId]);
 
   // ── Pan 제스처 (기존 드로잉 로직 유지 + 좌표 수집 추가) ────
@@ -138,27 +191,49 @@ export default function BoardEditorScreen() {
           color: brushColor,
           size: brushSize,
         };
-        setStrokes((ps) => [...ps, newStroke]);
+        const tempId = `${Date.now()}-${Math.random()}`;
+        setStrokeEntries((prev) => [...prev, { tempId, stroke: newStroke, itemId: null }]);
+
+        // 획 하나가 끝나는 즉시 board_items에 저장 → 다른 사람 화면엔 realtime 구독으로 반영됨
+        if (id !== 'new' && authorIdRef.current) {
+          insertStrokeItem(resolvedId, authorIdRef.current, newStroke).then((itemId) => {
+            if (!itemId) return;
+            setStrokeEntries((prev) =>
+              prev.map((e) => (e.tempId === tempId ? { ...e, itemId } : e)),
+            );
+          });
+        }
       }
       activePointsRef.current = [];
       setActivePath(null);
     });
 
-  // ── 실행취소 ──────────────────────────────────────────────
-  function handleUndo() {
-    setStrokes((prev) => prev.slice(0, -1));
+  // 뒤로갈 화면이 없으면(예: 딥링크로 바로 진입) router.back()이 앱 밖으로 나가버리므로 방어
+  function handleBack() {
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/(tabs)');
+    }
   }
 
-  // ── 저장 ──────────────────────────────────────────────────
+  // ── 실행취소 ──────────────────────────────────────────────
+  function handleUndo() {
+    setStrokeEntries((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      if (last.itemId) deleteBoardItem(last.itemId);
+      return prev.slice(0, -1);
+    });
+  }
+
+  // ── 저장 (획은 이미 그릴 때마다 저장됨 — 여기서는 보드의 마지막 수정일만 갱신) ──
   async function handleSave() {
     setSaveLabel('저장 중...');
     try {
-      await saveStrokes(resolvedId, strokes);
-      await upsertBoardMeta({
-        id: resolvedId,
-        title: boardTitle,
-        updatedAt: todayLabel(),
-      });
+      if (id !== 'new') {
+        await supabase.from('boards').update({ board_date: todayISODate() }).eq('id', resolvedId);
+      }
       setSaveLabel('저장됨 ✓');
       setTimeout(() => setSaveLabel('저장'), 2000);
     } catch {
@@ -172,7 +247,7 @@ export default function BoardEditorScreen() {
 
         {/* ══ 상단 바 ══════════════════════════════════════════ */}
         <View style={styles.topBar}>
-          <Pressable style={styles.iconBtn} onPress={() => router.back()}>
+          <Pressable style={styles.iconBtn} onPress={handleBack} hitSlop={8}>
             <FontAwesome name="chevron-left" size={16} color={colors.textDark} />
           </Pressable>
 

@@ -4,22 +4,18 @@ import {
   KeyboardAvoidingView,
   Platform,
   Pressable,
+  SafeAreaView,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
-import { router } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import FontAwesome from '@expo/vector-icons/FontAwesome';
 import { colors, radius, spacing } from '@/constants/theme';
-import { upsertBoardMeta, todayLabel } from '@/utils/storage';
-
-// ── 6자리 랜덤 초대 코드 생성 ─────────────────────────────────
-function generateCode(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 혼동 문자 제외
-  return Array.from({ length: 6 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
-}
+import { supabase } from '@/lib/supabase';
+import { todayISODate } from '@/utils/storage';
 
 type Privacy = 'public' | 'private';
 
@@ -63,50 +59,71 @@ function PrivacyOption({
 
 // ── 메인 화면 ─────────────────────────────────────────────────
 export default function CreateBoardScreen() {
+  const { groupId } = useLocalSearchParams<{ groupId?: string }>();
   const [boardName, setBoardName] = useState('');
   const [desc, setDesc] = useState('');
   const [privacy, setPrivacy] = useState<Privacy>('public');
-  const [inviteCode] = useState(() => generateCode());
-  const [copied, setCopied] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const canCreate = boardName.trim().length > 0;
+  const canCreate = boardName.trim().length > 0 && !!groupId;
 
-  function handleCopy() {
-    // 실제 클립보드 접근 없이 시각적 피드백만 제공
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  }
-
-  async function handleCreate() {
-    if (!canCreate || creating) return;
-    setCreating(true);
-    const newId = `board_${Date.now()}`;
-    try {
-      await upsertBoardMeta({
-        id: newId,
-        title: boardName.trim(),
-        updatedAt: todayLabel(),
-      });
-      // 편집 화면으로 이동 (새 보드 ID로, /board/new 아님)
-      router.replace(`/board/${newId}`);
-    } catch {
-      setCreating(false);
+  // 뒤로갈 화면이 없으면(예: 딥링크로 바로 진입) router.back()이 앱 밖으로 나가버리므로 방어
+  function handleBack() {
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/(tabs)');
     }
   }
 
+  async function handleCreate() {
+    if (!canCreate || creating || !groupId) return;
+    setErrorMsg(null);
+    setCreating(true);
+
+    const { data: userData } = await supabase.auth.getUser();
+    const userId = userData.user?.id;
+    if (!userId) {
+      setErrorMsg('로그인 정보를 확인할 수 없어요. 다시 로그인해주세요.');
+      setCreating(false);
+      return;
+    }
+
+    const { data: board, error } = await supabase
+      .from('boards')
+      .insert({
+        title: boardName.trim(),
+        group_id: groupId,
+        created_by: userId,
+        board_date: todayISODate(),
+      })
+      .select()
+      .single();
+
+    if (error || !board) {
+      setErrorMsg(error?.message ?? '보드를 만들지 못했어요.');
+      setCreating(false);
+      return;
+    }
+
+    // 편집 화면으로 이동 (실제 보드 id로) — 보드 접근 권한은 이제 group_members로 관리됨
+    router.replace(`/board/${board.id}`);
+  }
+
   return (
+    <SafeAreaView style={styles.container}>
     <KeyboardAvoidingView
-      style={styles.container}
+      style={styles.flex}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
       {/* ── 상단 헤더 ──────────────────────────────────────── */}
       <View style={styles.header}>
-        <Pressable style={styles.backBtn} onPress={() => router.back()}>
-          <FontAwesome name="chevron-left" size={16} color={colors.textDark} />
+        <Pressable style={styles.backBtn} onPress={handleBack} hitSlop={8}>
+          <FontAwesome name="chevron-left" size={18} color={colors.textDark} />
         </Pressable>
         <Text style={styles.headerTitle}>새 보드 만들기</Text>
-        <View style={{ width: 36 }} />
+        <View style={{ width: 44 }} />
       </View>
 
       <ScrollView
@@ -178,35 +195,7 @@ export default function CreateBoardScreen() {
           </View>
         </View>
 
-        {/* ── 초대 코드 ──────────────────────────────────── */}
-        <View style={styles.fieldBlock}>
-          <Text style={styles.fieldLabel}>초대 코드</Text>
-          <Text style={styles.codeDesc}>이 코드를 공유해 팀원을 초대하세요</Text>
-          <View style={styles.codeRow}>
-            {/* 코드 표시 */}
-            <View style={styles.codeBox}>
-              {inviteCode.split('').map((ch, i) => (
-                <View key={i} style={styles.codeChar}>
-                  <Text style={styles.codeCharText}>{ch}</Text>
-                </View>
-              ))}
-            </View>
-            {/* 복사 버튼 */}
-            <Pressable
-              style={[styles.copyBtn, copied && styles.copyBtnDone]}
-              onPress={handleCopy}
-            >
-              <FontAwesome
-                name={copied ? 'check' : 'copy'}
-                size={13}
-                color={copied ? colors.white : colors.primary}
-              />
-              <Text style={[styles.copyBtnText, copied && { color: colors.white }]}>
-                {copied ? '복사됨' : '복사'}
-              </Text>
-            </Pressable>
-          </View>
-        </View>
+        {errorMsg ? <Text style={styles.errorText}>{errorMsg}</Text> : null}
 
         {/* ── 보드 만들기 버튼 ─────────────────────────────── */}
         <Pressable
@@ -220,12 +209,14 @@ export default function CreateBoardScreen() {
         </Pressable>
       </ScrollView>
     </KeyboardAvoidingView>
+    </SafeAreaView>
   );
 }
 
 // ── 스타일 ────────────────────────────────────────────────────
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: colors.bgSoft },
+  flex: { flex: 1 },
 
   /* 헤더 */
   header: {
@@ -238,7 +229,7 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: colors.grayLine,
   },
-  backBtn: { width: 36, height: 36, alignItems: 'center', justifyContent: 'center' },
+  backBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   headerTitle: { fontSize: 16, fontWeight: '700', color: colors.textDark },
 
   /* 스크롤 */
@@ -344,55 +335,6 @@ const styles = StyleSheet.create({
     backgroundColor: colors.primary,
   },
 
-  /* 초대 코드 */
-  codeDesc: { fontSize: 12, color: colors.textSub, marginTop: -4 },
-  codeRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.md,
-  },
-  codeBox: {
-    flexDirection: 'row',
-    gap: spacing.xs,
-    flex: 1,
-  },
-  codeChar: {
-    flex: 1,
-    aspectRatio: 1,
-    backgroundColor: colors.white,
-    borderRadius: radius.sm,
-    borderWidth: 1.5,
-    borderColor: colors.primaryLight,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  codeCharText: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: colors.primary,
-    letterSpacing: 0,
-  },
-  copyBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    borderRadius: radius.md,
-    borderWidth: 1.5,
-    borderColor: colors.primary,
-    backgroundColor: colors.white,
-  },
-  copyBtnDone: {
-    backgroundColor: colors.primary,
-    borderColor: colors.primary,
-  },
-  copyBtnText: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: colors.primary,
-  },
-
   /* 보드 만들기 버튼 */
   createBtn: {
     backgroundColor: colors.primary,
@@ -417,5 +359,10 @@ const styles = StyleSheet.create({
   },
   createBtnTextDisabled: {
     color: colors.textLight,
+  },
+  errorText: {
+    color: colors.danger,
+    fontSize: 13,
+    textAlign: 'center',
   },
 });
