@@ -1,6 +1,7 @@
 // 로그인 화면 — 시안 1번 기반
 import React, { useState } from 'react';
 import {
+  ActivityIndicator,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -13,12 +14,33 @@ import {
 import { router } from 'expo-router';
 import FontAwesome from '@expo/vector-icons/FontAwesome';
 import { colors, radius, spacing } from '@/constants/theme';
+import { supabase } from '@/lib/supabase';
 
 export default function LoginScreen() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  function handleLogin() {
+  async function handleLogin() {
+    if (!email.trim() || !password) {
+      setErrorMsg('이메일과 비밀번호를 입력해주세요.');
+      return;
+    }
+
+    setErrorMsg(null);
+    setLoading(true);
+    const { error } = await supabase.auth.signInWithPassword({
+      email: email.trim(),
+      password,
+    });
+    setLoading(false);
+
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+
     router.replace('/(tabs)');
   }
 
@@ -66,9 +88,19 @@ export default function LoginScreen() {
             />
           </View>
 
+          {errorMsg ? <Text style={styles.errorText}>{errorMsg}</Text> : null}
+
           {/* 로그인 버튼 */}
-          <Pressable style={styles.loginBtn} onPress={handleLogin}>
-            <Text style={styles.loginBtnText}>로그인</Text>
+          <Pressable
+            style={[styles.loginBtn, loading && styles.loginBtnDisabled]}
+            onPress={handleLogin}
+            disabled={loading}
+          >
+            {loading ? (
+              <ActivityIndicator color={colors.white} />
+            ) : (
+              <Text style={styles.loginBtnText}>로그인</Text>
+            )}
           </Pressable>
         </View>
 
@@ -78,7 +110,7 @@ export default function LoginScreen() {
             <Text style={styles.linkText}>비밀번호 찾기</Text>
           </Pressable>
           <Text style={styles.linkDivider}>|</Text>
-          <Pressable>
+          <Pressable onPress={() => router.push('/signup')}>
             <Text style={[styles.linkText, styles.linkHighlight]}>회원가입</Text>
           </Pressable>
         </View>
@@ -199,11 +231,19 @@ const styles = StyleSheet.create({
     shadowRadius: 8,
     elevation: 4,
   },
+  loginBtnDisabled: {
+    opacity: 0.6,
+  },
   loginBtnText: {
     fontSize: 16,
     fontWeight: '700',
     color: colors.white,
     letterSpacing: 0.5,
+  },
+  errorText: {
+    color: colors.danger,
+    fontSize: 13,
+    marginTop: spacing.xs,
   },
 
   /* 링크 */

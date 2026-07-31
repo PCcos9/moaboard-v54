@@ -10,6 +10,7 @@ export const colors = {
   textSub: '#6B7280',
   textLight: '#9CA3AF',
   white: '#FFFFFF',
+  danger: '#EF4444',
 };
 
 export const spacing = { xs: 4, sm: 8, md: 16, lg: 24, xl: 32 };

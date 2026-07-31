@@ -1,9 +1,16 @@
 // 설정 화면 (스켈레톤)
 import React from 'react';
-import { SafeAreaView, StyleSheet, Text, View } from 'react-native';
-import { colors, spacing } from '@/constants/theme';
+import { Pressable, SafeAreaView, StyleSheet, Text, View } from 'react-native';
+import { router } from 'expo-router';
+import { colors, radius, spacing } from '@/constants/theme';
+import { supabase } from '@/lib/supabase';
 
 export default function SettingsTabScreen() {
+  async function handleLogout() {
+    await supabase.auth.signOut();
+    router.replace('/login');
+  }
+
   return (
     <SafeAreaView style={styles.safeArea}>
       <View style={styles.header}>
@@ -11,6 +18,9 @@ export default function SettingsTabScreen() {
       </View>
       <View style={styles.empty}>
         <Text style={styles.emptyText}>설정 화면</Text>
+        <Pressable style={styles.logoutBtn} onPress={handleLogout}>
+          <Text style={styles.logoutBtnText}>로그아웃</Text>
+        </Pressable>
       </View>
     </SafeAreaView>
   );
@@ -26,6 +36,19 @@ const styles = StyleSheet.create({
     borderBottomColor: colors.grayLine,
   },
   title: { fontSize: 20, fontWeight: '700', color: colors.textDark },
-  empty: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  empty: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: spacing.lg },
   emptyText: { fontSize: 15, color: colors.textLight },
+  logoutBtn: {
+    backgroundColor: colors.white,
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    borderColor: colors.grayLine,
+    paddingVertical: spacing.sm,
+    paddingHorizontal: spacing.xl,
+  },
+  logoutBtnText: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: colors.danger,
+  },
 });
