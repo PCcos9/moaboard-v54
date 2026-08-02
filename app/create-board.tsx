@@ -17,52 +17,10 @@ import { colors, radius, spacing } from '@/constants/theme';
 import { supabase } from '@/lib/supabase';
 import { formatDateLabel, todayISODate } from '@/utils/storage';
 
-type Privacy = 'public' | 'private';
-
-// ── 공개 설정 옵션 컴포넌트 ───────────────────────────────────
-function PrivacyOption({
-  selected,
-  onSelect,
-  icon,
-  title,
-  desc,
-}: {
-  selected: boolean;
-  onSelect: () => void;
-  icon: React.ComponentProps<typeof FontAwesome>['name'];
-  title: string;
-  desc: string;
-}) {
-  return (
-    <Pressable
-      style={[styles.privacyCard, selected && styles.privacyCardSelected]}
-      onPress={onSelect}
-    >
-      {/* 왼쪽 아이콘 */}
-      <View style={[styles.privacyIcon, selected && styles.privacyIconSelected]}>
-        <FontAwesome name={icon} size={16} color={selected ? colors.white : colors.textSub} />
-      </View>
-      {/* 텍스트 */}
-      <View style={{ flex: 1 }}>
-        <Text style={[styles.privacyTitle, selected && styles.privacyTitleSelected]}>
-          {title}
-        </Text>
-        <Text style={styles.privacyDesc}>{desc}</Text>
-      </View>
-      {/* 라디오 버튼 */}
-      <View style={[styles.radio, selected && styles.radioSelected]}>
-        {selected && <View style={styles.radioDot} />}
-      </View>
-    </Pressable>
-  );
-}
-
 // ── 메인 화면 ─────────────────────────────────────────────────
 export default function CreateBoardScreen() {
   const { groupId, date } = useLocalSearchParams<{ groupId?: string; date?: string }>();
   const [boardName, setBoardName] = useState('');
-  const [desc, setDesc] = useState('');
-  const [privacy, setPrivacy] = useState<Privacy>('public');
   const [creating, setCreating] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -164,45 +122,6 @@ export default function CreateBoardScreen() {
           </View>
         </View>
 
-        {/* ── 한 줄 소개 ─────────────────────────────────── */}
-        <View style={styles.fieldBlock}>
-          <Text style={styles.fieldLabel}>한 줄 소개 <Text style={styles.optional}>(선택)</Text></Text>
-          <View style={styles.inputWrap}>
-            <TextInput
-              style={[styles.textInput, { minHeight: 56 }]}
-              placeholder="보드에 대해 간단히 소개해 주세요"
-              placeholderTextColor={colors.textLight}
-              value={desc}
-              onChangeText={(v) => v.length <= 50 && setDesc(v)}
-              maxLength={50}
-              multiline
-              textAlignVertical="top"
-            />
-            <Text style={styles.counter}>{desc.length}/50</Text>
-          </View>
-        </View>
-
-        {/* ── 공개 설정 ──────────────────────────────────── */}
-        <View style={styles.fieldBlock}>
-          <Text style={styles.fieldLabel}>공개 설정</Text>
-          <View style={styles.privacyList}>
-            <PrivacyOption
-              selected={privacy === 'public'}
-              onSelect={() => setPrivacy('public')}
-              icon="globe"
-              title="전체 공개"
-              desc="링크를 가진 누구나 참여 가능"
-            />
-            <PrivacyOption
-              selected={privacy === 'private'}
-              onSelect={() => setPrivacy('private')}
-              icon="lock"
-              title="초대 전용"
-              desc="초대받은 사람만 참여 가능"
-            />
-          </View>
-        </View>
-
         {errorMsg ? <Text style={styles.errorText}>{errorMsg}</Text> : null}
 
         {/* ── 보드 만들기 버튼 ─────────────────────────────── */}
@@ -282,7 +201,6 @@ const styles = StyleSheet.create({
   /* 공통 필드 */
   fieldBlock: { gap: spacing.sm },
   fieldLabel: { fontSize: 14, fontWeight: '700', color: colors.textDark },
-  optional: { fontWeight: '400', color: colors.textLight },
 
   /* 텍스트 입력 */
   inputWrap: {
@@ -304,51 +222,6 @@ const styles = StyleSheet.create({
     color: colors.textLight,
     textAlign: 'right',
     marginTop: 4,
-  },
-
-  /* 공개 설정 */
-  privacyList: { gap: spacing.sm },
-  privacyCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.md,
-    backgroundColor: colors.white,
-    borderRadius: radius.md,
-    borderWidth: 1.5,
-    borderColor: colors.grayLine,
-    padding: spacing.md,
-  },
-  privacyCardSelected: {
-    borderColor: colors.primary,
-    backgroundColor: colors.bgSoft,
-  },
-  privacyIcon: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: colors.grayBg,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  privacyIconSelected: { backgroundColor: colors.primary },
-  privacyTitle: { fontSize: 14, fontWeight: '600', color: colors.textDark, marginBottom: 2 },
-  privacyTitleSelected: { color: colors.primary },
-  privacyDesc: { fontSize: 12, color: colors.textSub },
-  radio: {
-    width: 20,
-    height: 20,
-    borderRadius: 10,
-    borderWidth: 2,
-    borderColor: colors.grayLine,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  radioSelected: { borderColor: colors.primary },
-  radioDot: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    backgroundColor: colors.primary,
   },
 
   /* 보드 만들기 버튼 */
