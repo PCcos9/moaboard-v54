@@ -48,20 +48,21 @@ export default function JoinGroupScreen() {
       return;
     }
 
-    const { data: group, error: findError } = await supabase
-      .from('groups')
-      .select('id')
-      .eq('invite_code', code.trim().toUpperCase())
-      .maybeSingle();
+    // groups에 RLS를 켜면 "멤버만 조회" 정책 때문에 아직 멤버가 아닌 사람은
+    // invite_code로 직접 조회할 수 없다(정책은 행 단위라 "코드를 아는 사람만"을 표현 못 함).
+    // → SECURITY DEFINER 함수가 코드를 검증하고 group_id만 돌려준다.
+    //   대소문자/공백 정규화(upper/trim)는 함수 안에서 처리하므로 코드를 그대로 넘긴다.
+    const { data: groupId, error: findError } = await supabase
+      .rpc('find_group_by_invite_code', { p_code: code });
 
-    if (findError || !group) {
+    if (findError || !groupId) {
       setErrorMsg('초대 코드를 다시 확인해주세요.');
       setJoining(false);
       return;
     }
 
     const { error: joinError } = await supabase.from('group_members').insert({
-      group_id: group.id,
+      group_id: groupId as string,
       user_id: userId,
     });
 
