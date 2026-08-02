@@ -415,7 +415,7 @@ export default function BoardEditorScreen() {
   }
 
   // ── 저장 상태 ─────────────────────────────────────────────
-  const [saveLabel, setSaveLabel] = useState<'저장' | '저장 중...' | '저장됨 ✓'>('저장');
+  const [saveLabel, setSaveLabel] = useState<'저장' | '저장됨 ✓'>('저장');
 
   // ── 렌더링용 (stroke만 SkPath로 미리 변환, 나머지는 그대로 전달) ──
   const renderedItems = useMemo(
@@ -901,9 +901,6 @@ export default function BoardEditorScreen() {
             <Pressable style={styles.iconBtn} onPress={handleUndo}>
               <FontAwesome name="undo" size={15} color={colors.textDark} />
             </Pressable>
-            <Pressable style={styles.iconBtn}>
-              <FontAwesome name="repeat" size={15} color={colors.textDark} />
-            </Pressable>
             {/* 저장 버튼 (실제 동작) */}
             <Pressable
               style={[
@@ -911,12 +908,8 @@ export default function BoardEditorScreen() {
                 saveLabel === '저장됨 ✓' && styles.saveBtnDone,
               ]}
               onPress={handleSave}
-              disabled={saveLabel === '저장 중...'}
             >
               <Text style={styles.saveBtnText}>{saveLabel}</Text>
-            </Pressable>
-            <Pressable style={styles.iconBtn}>
-              <FontAwesome name="ellipsis-v" size={16} color={colors.textDark} />
             </Pressable>
           </View>
         </View>

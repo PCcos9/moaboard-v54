@@ -60,30 +60,6 @@ const CARD_STYLES = [
   { icon: 'music'      as const, iconBg: '#F0E8FF', iconColor: '#B45FE8' },
 ];
 
-const MEMBER_COLORS_POOL = [
-  ['#FF4B55', '#4B7BFF', '#FFD600'],
-  ['#7ED957', '#B45FE8', '#FF8A00'],
-  ['#FF4B55', '#4B7BFF', '#FFD600', '#7ED957'],
-  ['#FF8A00', '#4B7BFF'],
-];
-
-// ── 참여자 점 컴포넌트 ─────────────────────────────────────────
-function MemberDots({ colors: memberColors }: { colors: string[] }) {
-  return (
-    <View style={styles.memberDots}>
-      {memberColors.slice(0, 4).map((c, i) => (
-        <View
-          key={i}
-          style={[
-            styles.memberDot,
-            { backgroundColor: c, marginLeft: i > 0 ? -7 : 0, zIndex: memberColors.length - i },
-          ]}
-        />
-      ))}
-    </View>
-  );
-}
-
 // ── 보드 카드 ──────────────────────────────────────────────────
 function BoardCard({
   meta,
@@ -95,7 +71,6 @@ function BoardCard({
   onPress: () => void;
 }) {
   const style = CARD_STYLES[index % CARD_STYLES.length];
-  const memberColors = MEMBER_COLORS_POOL[index % MEMBER_COLORS_POOL.length];
 
   return (
     <Pressable style={styles.card} onPress={onPress}>
@@ -106,15 +81,7 @@ function BoardCard({
         <Text style={styles.cardTitle} numberOfLines={1}>{meta.title}</Text>
         <Text style={styles.cardDate}>{meta.updatedAt}</Text>
       </View>
-      <View style={styles.cardRight}>
-        <MemberDots colors={memberColors} />
-        <FontAwesome
-          name="chevron-right"
-          size={12}
-          color={colors.textLight}
-          style={{ marginLeft: spacing.sm }}
-        />
-      </View>
+      <FontAwesome name="chevron-right" size={12} color={colors.textLight} />
     </Pressable>
   );
 }
@@ -215,14 +182,6 @@ export default function HomeScreen() {
       {/* ── 상단 헤더 ─────────────────────────────────────── */}
       <View style={styles.header}>
         <Text style={styles.logo}>모아보드</Text>
-        <View style={styles.headerRight}>
-          <Pressable style={styles.headerIconBtn}>
-            <FontAwesome name="bell-o" size={20} color={colors.textDark} />
-          </Pressable>
-          <Pressable style={styles.avatarBtn}>
-            <Text style={styles.avatarText}>나</Text>
-          </Pressable>
-        </View>
       </View>
 
       {/* ── 콘텐츠 ───────────────────────────────────────── */}
@@ -276,13 +235,6 @@ const styles = StyleSheet.create({
     backgroundColor: colors.white,
   },
   logo: { fontFamily: 'Jua_400Regular', fontSize: 26, color: colors.primary, letterSpacing: 0 },
-  headerRight: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
-  headerIconBtn: { padding: spacing.xs + 2 },
-  avatarBtn: {
-    width: 32, height: 32, borderRadius: 16,
-    backgroundColor: colors.primaryLight, alignItems: 'center', justifyContent: 'center',
-  },
-  avatarText: { fontSize: 13, fontWeight: '700', color: colors.primary },
 
   bannerWrap: { paddingHorizontal: spacing.lg, paddingTop: spacing.xs },
 
@@ -315,9 +267,6 @@ const styles = StyleSheet.create({
   cardInfo: { flex: 1 },
   cardTitle: { fontSize: 15, fontWeight: '600', color: colors.textDark, marginBottom: 3 },
   cardDate: { fontSize: 12, color: colors.textLight },
-  cardRight: { flexDirection: 'row', alignItems: 'center' },
-  memberDots: { flexDirection: 'row', alignItems: 'center' },
-  memberDot: { width: 20, height: 20, borderRadius: 10, borderWidth: 2, borderColor: colors.white },
 
   addBtn: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'center',

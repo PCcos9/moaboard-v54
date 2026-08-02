@@ -112,27 +112,10 @@ export default function LoginScreen() {
 
         {/* ── 링크 ─────────────────────────────────────────── */}
         <View style={styles.links}>
-          <Pressable>
-            <Text style={styles.linkText}>비밀번호 찾기</Text>
-          </Pressable>
-          <Text style={styles.linkDivider}>|</Text>
+          <Text style={styles.linkText}>계정이 없으신가요?</Text>
           <Pressable onPress={() => router.push('/signup')}>
             <Text style={[styles.linkText, styles.linkHighlight]}>회원가입</Text>
           </Pressable>
-        </View>
-
-        {/* ── 소셜 로그인 구분선 ────────────────────────────── */}
-        <View style={styles.dividerRow}>
-          <View style={styles.dividerLine} />
-          <Text style={styles.dividerLabel}>또는</Text>
-          <View style={styles.dividerLine} />
-        </View>
-
-        {/* ── 소셜 로그인 버튼 3개 ──────────────────────────── */}
-        <View style={styles.socialRow}>
-          <SocialBtn icon="google" label="Google" color="#EA4335" />
-          <SocialBtn icon="github" label="GitHub" color="#222222" />
-          <SocialBtn icon="apple" label="Apple" color="#000000" />
         </View>
 
         {/* ── 하단 마스코트 ─────────────────────────────────── */}
@@ -146,24 +129,6 @@ export default function LoginScreen() {
         </View>
       </ScrollView>
     </KeyboardAvoidingView>
-  );
-}
-
-// ── 소셜 버튼 컴포넌트 ─────────────────────────────────────────
-function SocialBtn({
-  icon,
-  label,
-  color,
-}: {
-  icon: React.ComponentProps<typeof FontAwesome>['name'];
-  label: string;
-  color: string;
-}) {
-  return (
-    <Pressable style={styles.socialBtn}>
-      <FontAwesome name={icon} size={20} color={color} />
-      <Text style={styles.socialBtnText}>{label}</Text>
-    </Pressable>
   );
 }
 
@@ -272,46 +237,6 @@ const styles = StyleSheet.create({
   linkHighlight: {
     color: colors.primary,
     fontWeight: '600',
-  },
-  linkDivider: {
-    color: colors.grayLine,
-    fontSize: 13,
-  },
-
-  /* 구분선 */
-  dividerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.md,
-    marginBottom: spacing.lg,
-  },
-  dividerLine: {
-    flex: 1,
-    height: 1,
-    backgroundColor: colors.grayLine,
-  },
-  dividerLabel: {
-    fontSize: 13,
-    color: colors.textLight,
-  },
-
-  /* 소셜 로그인 */
-  socialRow: {
-    gap: spacing.sm,
-    marginBottom: spacing.xl,
-  },
-  socialBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: spacing.md,
-    paddingVertical: spacing.md,
-    paddingHorizontal: spacing.lg,
-  },
-  socialBtnText: {
-    fontSize: 15,
-    fontWeight: '500',
-    color: colors.textDark,
   },
 
   /* 마스코트 */
