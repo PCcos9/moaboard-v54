@@ -1,4 +1,4 @@
-// 탭 내비게이션 레이아웃 — 4탭 (홈/보드/알림/설정)
+// 탭 내비게이션 레이아웃 — 4탭 (홈/캘린더/알림/설정)
 import React from 'react';
 import { Tabs } from 'expo-router';
 import FontAwesome from '@expo/vector-icons/FontAwesome';
@@ -43,10 +43,10 @@ export default function TabLayout() {
         }}
       />
       <Tabs.Screen
-        name="two"
+        name="calendar"
         options={{
-          title: '보드',
-          tabBarIcon: ({ color }) => <TabIcon name="th-large" color={color} />,
+          title: '캘린더',
+          tabBarIcon: ({ color }) => <TabIcon name="calendar" color={color} />,
         }}
       />
       <Tabs.Screen

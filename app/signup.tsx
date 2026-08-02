@@ -20,6 +20,7 @@ import { ensureProfile } from '@/lib/profile';
 export default function SignupScreen() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
@@ -76,11 +77,11 @@ export default function SignupScreen() {
 
         {/* ── 입력 폼 ───────────────────────────────────────── */}
         <View style={styles.form}>
-          <View style={styles.inputWrapper}>
-            <FontAwesome name="envelope-o" size={16} color={colors.textLight} style={styles.inputIcon} />
+          <View style={styles.labeledRow}>
+            <Text style={styles.rowLabel}>이메일</Text>
             <TextInput
-              style={styles.input}
-              placeholder="이메일"
+              style={styles.rowInput}
+              placeholder="name@email.com"
               placeholderTextColor={colors.textLight}
               value={email}
               onChangeText={setEmail}
@@ -89,16 +90,19 @@ export default function SignupScreen() {
             />
           </View>
 
-          <View style={styles.inputWrapper}>
-            <FontAwesome name="lock" size={17} color={colors.textLight} style={styles.inputIcon} />
+          <View style={styles.labeledRow}>
+            <Text style={styles.rowLabel}>비밀번호</Text>
             <TextInput
-              style={styles.input}
-              placeholder="비밀번호"
+              style={styles.rowInput}
+              placeholder="8자 이상 입력해주세요"
               placeholderTextColor={colors.textLight}
               value={password}
               onChangeText={setPassword}
-              secureTextEntry
+              secureTextEntry={!showPassword}
             />
+            <Pressable onPress={() => setShowPassword((v) => !v)} hitSlop={8}>
+              <Text style={styles.pwToggle}>{showPassword ? '숨김' : '표시'}</Text>
+            </Pressable>
           </View>
 
           {errorMsg ? <Text style={styles.errorText}>{errorMsg}</Text> : null}
@@ -144,7 +148,7 @@ export default function SignupScreen() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: colors.bgSoft,
+    backgroundColor: colors.white,
   },
   scroll: {
     flexGrow: 1,
@@ -180,31 +184,40 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
     marginBottom: spacing.md,
   },
-  inputWrapper: {
+  labeledRow: {
     flexDirection: 'row',
     alignItems: 'center',
+    gap: spacing.sm,
     backgroundColor: colors.white,
     borderRadius: radius.lg,
-    borderWidth: 1,
+    borderWidth: 1.4,
     borderColor: colors.grayLine,
     paddingHorizontal: spacing.md,
+    height: 52,
   },
-  inputIcon: {
-    marginRight: spacing.sm,
+  rowLabel: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.textLight,
+    width: 56,
   },
-  input: {
+  rowInput: {
     flex: 1,
-    paddingVertical: spacing.md,
-    fontSize: 15,
+    fontSize: 14,
     color: colors.textDark,
   },
+  pwToggle: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.primaryDark,
+  },
   signupBtn: {
-    backgroundColor: colors.primary,
+    backgroundColor: colors.primaryDark,
     borderRadius: radius.lg,
     paddingVertical: spacing.md + 2,
     alignItems: 'center',
     marginTop: spacing.xs,
-    shadowColor: colors.primary,
+    shadowColor: colors.primaryDark,
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.3,
     shadowRadius: 8,

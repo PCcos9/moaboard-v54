@@ -20,6 +20,7 @@ import { ensureProfile } from '@/lib/profile';
 export default function LoginScreen() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -59,8 +60,8 @@ export default function LoginScreen() {
         {/* ── 로고 ─────────────────────────────────────────── */}
         <View style={styles.logoArea}>
           <Text style={styles.logoText}>모아보드</Text>
-          <Text style={styles.greeting}>반가워요! 👋</Text>
-          <Text style={styles.subGreeting}>함께 그리고, 함께 모으는 보드</Text>
+          <Text style={styles.greeting}>반가워요</Text>
+          <Text style={styles.subGreeting}>계정에 로그인해 주세요</Text>
         </View>
 
         {/* ── 입력 폼 ───────────────────────────────────────── */}
@@ -86,8 +87,11 @@ export default function LoginScreen() {
               placeholderTextColor={colors.textLight}
               value={password}
               onChangeText={setPassword}
-              secureTextEntry
+              secureTextEntry={!showPassword}
             />
+            <Pressable onPress={() => setShowPassword((v) => !v)} hitSlop={8}>
+              <Text style={styles.pwToggle}>{showPassword ? '숨김' : '표시'}</Text>
+            </Pressable>
           </View>
 
           {errorMsg ? <Text style={styles.errorText}>{errorMsg}</Text> : null}
@@ -134,7 +138,7 @@ export default function LoginScreen() {
         {/* ── 하단 마스코트 ─────────────────────────────────── */}
         <View style={styles.mascotArea}>
           <View style={styles.mascotBubble}>
-            <Text style={styles.mascotEmoji}>🌿</Text>
+            <Text style={{ fontSize: 24 }}>🌿</Text>
           </View>
           <View style={[styles.mascotBubble, styles.mascotBubbleSm, { marginLeft: -8 }]}>
             <Text style={{ fontSize: 14 }}>✨</Text>
@@ -167,7 +171,7 @@ function SocialBtn({
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: colors.bgSoft,
+    backgroundColor: colors.white,
   },
   scroll: {
     flexGrow: 1,
@@ -208,7 +212,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: colors.white,
     borderRadius: radius.lg,
-    borderWidth: 1,
+    borderWidth: 1.4,
     borderColor: colors.grayLine,
     paddingHorizontal: spacing.md,
   },
@@ -221,13 +225,18 @@ const styles = StyleSheet.create({
     fontSize: 15,
     color: colors.textDark,
   },
+  pwToggle: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.primaryDark,
+  },
   loginBtn: {
-    backgroundColor: colors.primary,
+    backgroundColor: colors.primaryDark,
     borderRadius: radius.lg,
     paddingVertical: spacing.md + 2,
     alignItems: 'center',
     marginTop: spacing.xs,
-    shadowColor: colors.primary,
+    shadowColor: colors.primaryDark,
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.3,
     shadowRadius: 8,
@@ -294,18 +303,10 @@ const styles = StyleSheet.create({
   socialBtn: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'center',
     gap: spacing.md,
-    backgroundColor: colors.white,
-    borderRadius: radius.lg,
-    borderWidth: 1,
-    borderColor: colors.grayLine,
     paddingVertical: spacing.md,
     paddingHorizontal: spacing.lg,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.05,
-    shadowRadius: 4,
-    elevation: 1,
   },
   socialBtnText: {
     fontSize: 15,

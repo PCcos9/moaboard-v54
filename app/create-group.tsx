@@ -172,7 +172,7 @@ export default function CreateGroupScreen() {
 
 // ── 스타일 ────────────────────────────────────────────────────
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: colors.bgSoft },
+  container: { flex: 1, backgroundColor: colors.white },
   flex: { flex: 1 },
 
   header: {
@@ -200,7 +200,7 @@ const styles = StyleSheet.create({
   inputWrap: {
     backgroundColor: colors.white,
     borderRadius: radius.md,
-    borderWidth: 1,
+    borderWidth: 1.4,
     borderColor: colors.grayLine,
     paddingHorizontal: spacing.md,
     paddingTop: spacing.md,
@@ -267,11 +267,11 @@ const styles = StyleSheet.create({
   },
 
   createBtn: {
-    backgroundColor: colors.primary,
+    backgroundColor: colors.primaryDark,
     borderRadius: radius.full,
     paddingVertical: spacing.md + 2,
     alignItems: 'center',
-    shadowColor: colors.primary,
+    shadowColor: colors.primaryDark,
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.28,
     shadowRadius: 8,

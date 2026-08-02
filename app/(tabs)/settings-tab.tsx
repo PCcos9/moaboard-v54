@@ -27,7 +27,7 @@ export default function SettingsTabScreen() {
 }
 
 const styles = StyleSheet.create({
-  safeArea: { flex: 1, backgroundColor: colors.bgSoft },
+  safeArea: { flex: 1, backgroundColor: colors.white },
   header: {
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.md,

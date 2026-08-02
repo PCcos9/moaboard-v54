@@ -1,6 +1,7 @@
 // 모아보드 디자인 토큰
 export const colors = {
   primary: '#7ED957',
+  primaryDark: '#40912C',
   primaryLight: '#BDE9A5',
   bgSoft: '#F1F8ED',
   accentYellow: '#FFF7D6',

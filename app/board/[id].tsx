@@ -1,21 +1,45 @@
 // 보드 에디터 화면 — 저장/불러오기 포함
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Alert,
+  AppState,
+  Image,
   Pressable,
   SafeAreaView,
+  ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 import { router, useLocalSearchParams } from 'expo-router';
-import { Canvas, Path, Skia } from '@shopify/react-native-skia';
+import {
+  Canvas, Path, Skia,
+  Image as SkiaImage, Text as SkiaText,
+  Group, useImage, useFont,
+} from '@shopify/react-native-skia';
 import type { SkPath } from '@shopify/react-native-skia';
 import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler';
+import * as ImagePicker from 'expo-image-picker';
 import FontAwesome from '@expo/vector-icons/FontAwesome';
 import { colors, radius, spacing } from '@/constants/theme';
 import { supabase } from '@/lib/supabase';
-import { insertStrokeItem, deleteBoardItem, loadStrokeItems } from '@/lib/boardItems';
-import { type StrokeData, todayLabel, todayISODate } from '@/utils/storage';
+import {
+  insertStrokeItem,
+  insertPhotoItem,
+  insertStickerItem,
+  insertTextItem,
+  deleteBoardItem,
+  updateBoardItem,
+  loadBoardItems,
+  type MediaData,
+  type TextData,
+  type BoardItemRow,
+} from '@/lib/boardItems';
+import { uploadBoardPhoto } from '@/lib/boardPhotos';
+import { STICKER_CATEGORIES, resolveSticker } from '@/assets/stickers/manifest';
+import { TEXT_FONTS, resolveTextFont, resolveRNFontFamily, type TextFontKey } from '@/constants/textFonts';
+import { type StrokeData, todayLabel } from '@/utils/storage';
 
 // ── 색상 팔레트 ───────────────────────────────────────────────
 const PALETTE = [
@@ -25,6 +49,15 @@ const PALETTE = [
 
 // ── 브러시 굵기 프리셋 ────────────────────────────────────────
 const SIZES = [3, 6, 11];
+
+// 선택된 아이템의 회전 핸들이 위쪽 가장자리에서 얼마나 떨어져 뜨는지(px)
+const ROTATE_GAP = 30;
+
+// 드래그·리사이즈·회전 중 서버로 보내는 최대 빈도 (80ms ≈ 초당 12.5회, 요청한 10~20회/초 범위)
+const REALTIME_SEND_THROTTLE_MS = 80;
+
+// 내가 보낸 UPDATE가 realtime으로 그대로 되돌아왔을 때(echo) 무시할 시간 창(ms)
+const ECHO_SUPPRESS_MS = 1500;
 
 // ── 모눈 격자 경로 ────────────────────────────────────────────
 function buildGridPath(): SkPath {
@@ -47,8 +80,224 @@ function strokeToSkPath(stroke: StrokeData): SkPath {
 
 type Tool = 'select' | 'brush' | 'eraser' | 'text' | 'sticker' | 'shape';
 
-// 화면에 그려진 획 하나 + 그 획의 board_items 행 id (아직 insert 중이면 null)
-type StrokeEntry = { tempId: string; stroke: StrokeData; itemId: string | null };
+// 하단 시트에서 보여줄 도구 카드(아이콘 + 라벨)
+const TOOL_META: { key: Tool; icon: React.ComponentProps<typeof FontAwesome>['name']; label: string }[] = [
+  { key: 'select', icon: 'mouse-pointer', label: '선택' },
+  { key: 'brush', icon: 'pencil', label: '펜' },
+  { key: 'eraser', icon: 'eraser', label: '지우개' },
+  { key: 'text', icon: 'font', label: '텍스트' },
+  { key: 'sticker', icon: 'smile-o', label: '스티커' },
+  { key: 'shape', icon: 'square-o', label: '도형' },
+];
+
+// 캔버스 위 아이템의 위치/크기/회전 — 사진·스티커는 실제 값, 텍스트는 글자 수/폰트 크기로 추정한 값
+type Box = { x: number; y: number; width: number; height: number; rotation: number };
+
+// 캔버스에 올라가는 아이템(획/사진/스티커/텍스트) 하나 + 그 항목의 board_items 행 id (아직 insert 중이면 null)
+// 배열 순서 = z-order (나중 항목이 위에 그려짐) — 실제 생성된 순서대로 한 배열에 섞여 있어야 함
+// 사진·스티커는 위치/이동/리사이즈/회전 로직을 완전히 공유하므로 media(MediaData)로 통일
+type CanvasItem =
+  | { tempId: string; itemId: string | null; type: 'stroke'; stroke: StrokeData }
+  | { tempId: string; itemId: string | null; type: 'photo' | 'sticker'; media: MediaData }
+  | { tempId: string; itemId: string | null; type: 'text'; text: TextData };
+
+// 텍스트는 width/height를 저장하지 않아서, 글자 수와 폰트 크기로 대략적인 박스를 추정한다
+// (정확한 Skia 폰트 측정 대신 쓰는 단순화 — 한글/전각 문자는 폰트 크기만큼, 영문/숫자는 그보다 좁게 계산)
+function estimateTextBox(text: TextData): Box {
+  let width = 0;
+  for (const ch of text.content) {
+    width += ch.charCodeAt(0) > 0x2000 ? text.fontSize : text.fontSize * 0.56;
+  }
+  width = Math.max(width, text.fontSize * 0.8);
+  const height = text.fontSize * 1.3;
+  return { x: text.x, y: text.y, width, height, rotation: text.rotation };
+}
+
+// 아이템의 현재 박스(위치/크기/회전) — 획은 선택 대상이 아니라 null
+function getItemBox(item: CanvasItem): Box | null {
+  if (item.type === 'photo' || item.type === 'sticker') return item.media;
+  if (item.type === 'text') return estimateTextBox(item.text);
+  return null;
+}
+
+// board_items 행(서버 형태) → 캔버스 아이템(화면 상태 형태) — 최초 로드와 재연결 시 refetch에서 공통으로 씀
+function rowToCanvasItem(row: BoardItemRow): CanvasItem {
+  if (row.type === 'stroke') return { tempId: row.id, itemId: row.id, type: 'stroke', stroke: row.data };
+  if (row.type === 'text') return { tempId: row.id, itemId: row.id, type: 'text', text: row.data };
+  return { tempId: row.id, itemId: row.id, type: row.type, media: row.data };
+}
+
+// 아이템의 x,y만 바꾼 새 아이템을 만든다 (이동 제스처용)
+function withPosition(item: CanvasItem, x: number, y: number): CanvasItem {
+  if (item.type === 'text') return { ...item, text: { ...item.text, x, y } };
+  if (item.type === 'photo' || item.type === 'sticker') return { ...item, media: { ...item.media, x, y } };
+  return item;
+}
+
+// board_items.data로 저장할 실제 데이터 (획은 저장 대상 아님)
+function getPersistData(item: CanvasItem): MediaData | TextData | null {
+  if (item.type === 'text') return item.text;
+  if (item.type === 'photo' || item.type === 'sticker') return item.media;
+  return null;
+}
+
+// ── 사진/스티커 아이템 렌더링 (Skia Image) ─────────────────────
+function MediaLayer({ type, media }: { type: 'photo' | 'sticker'; media: MediaData }) {
+  const source = type === 'sticker' ? resolveSticker(media.source) : media.source;
+  const image = useImage(source ?? undefined);
+  if (!image) return null;
+
+  const cx = media.x + media.width / 2;
+  const cy = media.y + media.height / 2;
+
+  return (
+    <Group
+      transform={[
+        { translateX: cx }, { translateY: cy },
+        { rotate: media.rotation },
+        { translateX: -cx }, { translateY: -cy },
+      ]}
+    >
+      <SkiaImage
+        image={image}
+        x={media.x}
+        y={media.y}
+        width={media.width}
+        height={media.height}
+        fit={type === 'sticker' ? 'contain' : 'cover'}
+      />
+    </Group>
+  );
+}
+
+// ── 텍스트 아이템 렌더링 (Skia Text) ────────────────────────────
+function TextLayer({ text }: { text: TextData }) {
+  const font = useFont(resolveTextFont(text.fontFamily), text.fontSize);
+  if (!font) return null;
+
+  const box = estimateTextBox(text);
+  const cx = box.x + box.width / 2;
+  const cy = box.y + box.height / 2;
+
+  return (
+    <Group
+      transform={[
+        { translateX: cx }, { translateY: cy },
+        { rotate: text.rotation },
+        { translateX: -cx }, { translateY: -cy },
+      ]}
+    >
+      <SkiaText x={text.x} y={text.y + text.fontSize * 0.85} text={text.content} font={font} color={text.color} />
+    </Group>
+  );
+}
+
+// 캔버스 좌표(x,y)가 어떤 아이템 위에 있는지(회전 반영) 검사 — 나중에 그려진(위에 있는) 것부터 검사
+function hitTestItem(items: CanvasItem[], x: number, y: number): CanvasItem | null {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    const box = getItemBox(it);
+    if (!box) continue;
+    const cx = box.x + box.width / 2;
+    const cy = box.y + box.height / 2;
+    const dx = x - cx;
+    const dy = y - cy;
+    const cos = Math.cos(-box.rotation);
+    const sin = Math.sin(-box.rotation);
+    const localX = dx * cos - dy * sin;
+    const localY = dx * sin + dy * cos;
+    if (Math.abs(localX) <= box.width / 2 && Math.abs(localY) <= box.height / 2) {
+      return it;
+    }
+  }
+  return null;
+}
+
+// ── 선택된 아이템의 테두리 + 리사이즈/회전(+텍스트면 수정) 핸들 (Skia 캔버스 위에 얹는 RN 오버레이) ──
+function ItemHandles({
+  box,
+  onLiveChange,
+  onCommit,
+  onEdit,
+}: {
+  box: Box;
+  onLiveChange: (next: Box) => void;
+  onCommit: () => void;
+  onEdit?: () => void;
+}) {
+  // 리사이즈: 중심을 고정하고, 반대쪽 코너까지의 로컬(회전 반영) 거리 비율로 균등 스케일
+  const resizeStartRef = useRef<Box | null>(null);
+  const resizePan = Gesture.Pan()
+    .runOnJS(true)
+    .onBegin(() => { resizeStartRef.current = box; })
+    .onUpdate((e) => {
+      const orig = resizeStartRef.current;
+      if (!orig) return;
+      const origCx = orig.x + orig.width / 2;
+      const origCy = orig.y + orig.height / 2;
+      const cornerX = orig.x + orig.width + e.translationX;
+      const cornerY = orig.y + orig.height + e.translationY;
+      const dx = cornerX - origCx;
+      const dy = cornerY - origCy;
+      const cos = Math.cos(-orig.rotation);
+      const sin = Math.sin(-orig.rotation);
+      const localDist = Math.hypot(dx * cos - dy * sin, dx * sin + dy * cos);
+      const origLocalDist = Math.hypot(orig.width / 2, orig.height / 2);
+      const scale = Math.min(Math.max(localDist / origLocalDist, 0.25), 6);
+      const width = orig.width * scale;
+      const height = orig.height * scale;
+      onLiveChange({ ...orig, x: origCx - width / 2, y: origCy - height / 2, width, height });
+    })
+    .onEnd(() => {
+      resizeStartRef.current = null;
+      onCommit();
+    });
+
+  // 회전: 중심 기준, 회전 핸들의 새 위치가 가리키는 각도로 설정
+  const rotateStartRef = useRef<Box | null>(null);
+  const rotatePan = Gesture.Pan()
+    .runOnJS(true)
+    .onBegin(() => { rotateStartRef.current = box; })
+    .onUpdate((e) => {
+      const orig = rotateStartRef.current;
+      if (!orig) return;
+      const origCx = orig.x + orig.width / 2;
+      const origCy = orig.y + orig.height / 2;
+      const r = orig.height / 2 + ROTATE_GAP;
+      const handleX = origCx + r * Math.sin(orig.rotation) + e.translationX;
+      const handleY = origCy - r * Math.cos(orig.rotation) + e.translationY;
+      const rotation = Math.atan2(handleX - origCx, -(handleY - origCy));
+      onLiveChange({ ...orig, rotation });
+    })
+    .onEnd(() => {
+      rotateStartRef.current = null;
+      onCommit();
+    });
+
+  return (
+    <View
+      pointerEvents="box-none"
+      style={[
+        styles.selectionBox,
+        { left: box.x, top: box.y, width: box.width, height: box.height, transform: [{ rotate: `${box.rotation}rad` }] },
+      ]}
+    >
+      <GestureDetector gesture={resizePan}>
+        <View style={[styles.handle, { left: box.width - 11, top: box.height - 11 }]} />
+      </GestureDetector>
+      <GestureDetector gesture={rotatePan}>
+        <View style={[styles.handle, styles.rotateHandle, { left: box.width / 2 - 11, top: -(ROTATE_GAP + 11) }]}>
+          <FontAwesome name="repeat" size={11} color={colors.white} />
+        </View>
+      </GestureDetector>
+      {onEdit && (
+        <Pressable onPress={onEdit} style={[styles.handle, styles.rotateHandle, { left: -11, top: -11 }]}>
+          <FontAwesome name="pencil" size={11} color={colors.white} />
+        </Pressable>
+      )}
+    </View>
+  );
+}
 
 // ── 왼쪽 툴바 버튼 ───────────────────────────────────────────
 function ToolBtn({
@@ -79,12 +328,20 @@ export default function BoardEditorScreen() {
     : `보드 · ${resolvedId.slice(-6)}`;
 
   // ── 드로잉 상태 ───────────────────────────────────────────
-  const [strokeEntries, setStrokeEntries] = useState<StrokeEntry[]>([]);
+  const [items, setItems] = useState<CanvasItem[]>([]);
   const [activePath, setActivePath] = useState<SkPath | null>(null);
   // 현재 획의 좌표를 ref로 수집 (리렌더 불필요)
   const activePointsRef = useRef<{ x: number; y: number }[]>([]);
 
-  // 현재 로그인한 유저 id (board_items.author_id로 씀, realtime에서 내 것 걸러내는 데도 씀)
+  // items의 최신 값을 비동기 콜백(사진 업로드 완료 시 등)에서 읽기 위한 ref
+  const itemsRef = useRef<CanvasItem[]>([]);
+  useEffect(() => { itemsRef.current = items; }, [items]);
+
+  // 선택된 아이템(select 도구일 때만 의미 있음) + 이동 중인 항목의 시작 스냅샷
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const dragRef = useRef<{ tempId: string; itemId: string | null; origItem: CanvasItem } | null>(null);
+
+  // 현재 로그인한 유저 id (board_items.author_id로 씀, realtime INSERT에서 내가 만든 것 걸러내는 데도 씀)
   const authorIdRef = useRef<string | null>(null);
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => {
@@ -92,81 +349,220 @@ export default function BoardEditorScreen() {
     });
   }, []);
 
+  // itemId별로 내가 방금 UPDATE를 보낸 시각 — realtime UPDATE echo(내가 보낸 게 그대로 되돌아온 것) 억제용
+  // board_items.author_id는 그 행을 "누가 만들었는지"(고정값)라서 UPDATE는 author_id로 내 것 여부를 못 가른다
+  // (다른 사람이 만든 요소를 내가 옮기면 author_id는 원작성자로 그대로 남아있음) — 그래서 시간 기반으로 판단한다
+  const lastLocalSendRef = useRef<Map<string, number>>(new Map());
+  function markLocalSend(itemId: string) {
+    lastLocalSendRef.current.set(itemId, Date.now());
+  }
+
   // ── 브러시 설정 ───────────────────────────────────────────
   const [tool, setTool] = useState<Tool>('brush');
   const [brushColor, setBrushColor] = useState(PALETTE[0]);
   const [brushSize, setBrushSize] = useState(SIZES[1]);
+  const [toolsOpen, setToolsOpen] = useState(false);
+
+  // ── 스티커 피커 ────────────────────────────────────────────
+  const [stickerPickerOpen, setStickerPickerOpen] = useState(false);
+  const [stickerCategory, setStickerCategory] = useState(STICKER_CATEGORIES[0]?.key ?? '');
+  const activeCategory = STICKER_CATEGORIES.find((c) => c.key === stickerCategory) ?? STICKER_CATEGORIES[0];
+
+  function openStickerPicker() {
+    setTool('sticker');
+    setToolsOpen(false);
+    setTextEditorOpen(false);
+    setStickerPickerOpen(true);
+  }
+
+  // ── 텍스트 편집기(새로 추가 / 기존 텍스트 수정 공용) ────────
+  const [textEditorOpen, setTextEditorOpen] = useState(false);
+  const [textEditTempId, setTextEditTempId] = useState<string | null>(null); // null이면 새로 추가
+  const [draftContent, setDraftContent] = useState('');
+  const [draftFontKey, setDraftFontKey] = useState<TextFontKey>('default');
+  const [draftFontSize, setDraftFontSize] = useState(28);
+  const [draftColor, setDraftColor] = useState(PALETTE[0]);
+
+  function openTextEditorCreate() {
+    setTool('text');
+    setToolsOpen(false);
+    setStickerPickerOpen(false);
+    setTextEditTempId(null);
+    setDraftContent('');
+    setDraftFontKey('default');
+    setDraftFontSize(28);
+    setDraftColor(PALETTE[0]);
+    setTextEditorOpen(true);
+  }
+
+  function openTextEditorEdit(item: CanvasItem) {
+    if (item.type !== 'text') return;
+    setTextEditTempId(item.tempId);
+    setDraftContent(item.text.content);
+    setDraftFontKey(item.text.fontFamily as TextFontKey);
+    setDraftFontSize(item.text.fontSize);
+    setDraftColor(item.text.color);
+    setTextEditorOpen(true);
+  }
+
+  const brushIndex = SIZES.indexOf(brushSize);
+  const brushPct = (brushIndex / (SIZES.length - 1)) * 100;
+  function brushDown() {
+    if (brushIndex > 0) setBrushSize(SIZES[brushIndex - 1]);
+  }
+  function brushUp() {
+    if (brushIndex < SIZES.length - 1) setBrushSize(SIZES[brushIndex + 1]);
+  }
 
   // ── 저장 상태 ─────────────────────────────────────────────
   const [saveLabel, setSaveLabel] = useState<'저장' | '저장 중...' | '저장됨 ✓'>('저장');
 
-  // ── 렌더링용 SkPath (strokeEntries가 바뀔 때만 재계산) ──────
-  const renderedStrokes = useMemo(
-    () => strokeEntries.map((e) => ({
-      skPath: strokeToSkPath(e.stroke),
-      color: e.stroke.color,
-      size: e.stroke.size,
-    })),
-    [strokeEntries],
+  // ── 렌더링용 (stroke만 SkPath로 미리 변환, 나머지는 그대로 전달) ──
+  const renderedItems = useMemo(
+    () => items.map((it) => {
+      if (it.type === 'stroke') {
+        return { key: it.tempId, type: 'stroke' as const, skPath: strokeToSkPath(it.stroke), color: it.stroke.color, size: it.stroke.size };
+      }
+      if (it.type === 'text') {
+        return { key: it.tempId, type: 'text' as const, text: it.text };
+      }
+      return { key: it.tempId, type: it.type, media: it.media };
+    }),
+    [items],
   );
 
   const gridPath = useMemo(() => buildGridPath(), []);
 
-  // ── 마운트 시 board_items(type='stroke')에서 획 불러오기 ────
+  // ── 마운트 시 board_items(획+사진+스티커+텍스트)에서 캔버스 항목 불러오기 ──
   useEffect(() => {
     if (id === 'new') return; // 새 보드는 불러올 데이터 없음
-    loadStrokeItems(resolvedId).then((items) => {
-      if (items.length > 0) {
-        setStrokeEntries(items.map((it) => ({ tempId: it.id, stroke: it.data, itemId: it.id })));
-      }
+    loadBoardItems(resolvedId).then((rows) => {
+      if (rows.length === 0) return;
+      setItems(rows.map(rowToCanvasItem));
     });
   }, [resolvedId]);
 
-  // ── board_items 실시간 구독 (다른 사람이 그리거나 지운 것을 반영) ──
+  // ── board_items 실시간 구독 (다른 사람이 그리거나 지운/옮긴 것을 반영) ──
+  // 채널이 CHANNEL_ERROR/TIMED_OUT/CLOSED로 끊기면 자동 재구독하고, 재구독 시 서버 최신 상태를
+  // 한 번 다시 불러와서 끊긴 동안 놓친 변경분을 반영한다. 앱이 백그라운드→포그라운드로 돌아올 때도 같은 방식으로 확인한다.
   useEffect(() => {
     if (id === 'new') return; // 실제 보드가 아니면 구독할 board_id가 없음
 
-    const channel = supabase
-      .channel(`board-items-${resolvedId}`)
-      .on(
-        'postgres_changes',
-        {
-          event: 'INSERT',
-          schema: 'public',
-          table: 'board_items',
-          filter: `board_id=eq.${resolvedId}`,
-        },
-        (payload) => {
-          const row = payload.new as { id: string; type: string; author_id: string; data: StrokeData };
-          if (row.type !== 'stroke') return;
-          if (row.author_id === authorIdRef.current) return; // 내가 그린 건 이미 로컬에 렌더돼 있음
-          setStrokeEntries((prev) => [...prev, { tempId: row.id, stroke: row.data, itemId: row.id }]);
-        },
-      )
-      .on(
-        'postgres_changes',
-        {
-          event: 'DELETE',
-          schema: 'public',
-          table: 'board_items',
-          filter: `board_id=eq.${resolvedId}`,
-        },
-        (payload) => {
-          const row = payload.old as { id: string };
-          setStrokeEntries((prev) => prev.filter((e) => e.itemId !== row.id));
-        },
-      )
-      .subscribe();
+    let cancelled = false;
+    let channel: ReturnType<typeof supabase.channel> | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let hasSubscribedOnce = false;
+
+    // 끊겼다가 다시 붙었을 때 놓친 INSERT/UPDATE/DELETE를 서버 최신 상태로 반영
+    // (아직 insert 응답을 못 받은 로컬 전용 항목(itemId 없음)은 덮어쓰지 않고 그대로 유지)
+    async function refetchAndMerge() {
+      const rows = await loadBoardItems(resolvedId);
+      if (cancelled) return;
+      const serverItems = rows.map(rowToCanvasItem);
+      setItems((prev) => {
+        const localOnly = prev.filter((it) => !it.itemId);
+        return [...serverItems, ...localOnly];
+      });
+    }
+
+    function scheduleReconnect() {
+      if (cancelled || reconnectTimer) return;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (cancelled) return;
+        if (channel) supabase.removeChannel(channel);
+        connect();
+      }, 2000);
+    }
+
+    function connect() {
+      channel = supabase
+        .channel(`board-items-${resolvedId}`)
+        .on(
+          'postgres_changes',
+          { event: 'INSERT', schema: 'public', table: 'board_items', filter: `board_id=eq.${resolvedId}` },
+          (payload) => {
+            const row = payload.new as { id: string; type: string; author_id: string; data: StrokeData | MediaData | TextData };
+            if (row.author_id === authorIdRef.current) return; // 내가 그린/올린 건 이미 로컬에 렌더돼 있음
+            if (row.type !== 'stroke' && row.type !== 'photo' && row.type !== 'sticker' && row.type !== 'text') return;
+            // 최초 로드/재연결 refetch와 완전히 같은 변환 함수를 써서 itemId 설정이 세 경로에서 절대 어긋나지 않게 한다
+            setItems((prev) => [...prev, rowToCanvasItem(row as unknown as BoardItemRow)]);
+          },
+        )
+        .on(
+          'postgres_changes',
+          { event: 'DELETE', schema: 'public', table: 'board_items', filter: `board_id=eq.${resolvedId}` },
+          (payload) => {
+            const row = payload.old as { id: string };
+            setItems((prev) => prev.filter((it) => it.itemId !== row.id));
+          },
+        )
+        .on(
+          'postgres_changes',
+          { event: 'UPDATE', schema: 'public', table: 'board_items', filter: `board_id=eq.${resolvedId}` },
+          (payload) => {
+            // 이동/리사이즈/회전/텍스트수정만 UPDATE로 발생함(획은 항상 insert/delete만)
+            const row = payload.new as { id: string; type: string; data: MediaData | TextData };
+            // author_id는 원작성자(고정값)라 "누가 지금 옮겼는지"와 무관 — 내가 방금 보낸 전송의 echo인지는
+            // 시간 기반(markLocalSend)으로 판단한다. 이래야 다른 사람이 내가 만든 요소를 옮겨도 정상 반영된다.
+            const lastSent = lastLocalSendRef.current.get(row.id);
+            if (lastSent && Date.now() - lastSent < ECHO_SUPPRESS_MS) return;
+            if (row.type === 'photo' || row.type === 'sticker') {
+              setItems((prev) => prev.map((it) => (it.itemId === row.id ? { ...it, media: row.data as MediaData } : it)));
+            } else if (row.type === 'text') {
+              setItems((prev) => prev.map((it) => (it.itemId === row.id ? { ...it, text: row.data as TextData } : it)));
+            }
+          },
+        )
+        .subscribe((status) => {
+          console.log(`[realtime] board-items-${resolvedId}: ${status}`);
+          if (status === 'SUBSCRIBED') {
+            if (hasSubscribedOnce) refetchAndMerge(); // 재연결된 경우에만 — 최초 연결은 마운트 로드가 이미 처리함
+            hasSubscribedOnce = true;
+          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+            scheduleReconnect();
+          }
+        });
+    }
+
+    connect();
+
+    // 백그라운드에 있다가 앱이 다시 포그라운드로 올 때 채널이 죽어있으면 재연결, 살아있으면 놓친 변경분만 확인
+    const appStateSub = AppState.addEventListener('change', (state) => {
+      if (state !== 'active' || !channel) return;
+      if (channel.state !== 'joined') {
+        supabase.removeChannel(channel);
+        connect();
+      } else {
+        refetchAndMerge();
+      }
+    });
 
     return () => {
-      supabase.removeChannel(channel);
+      cancelled = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      appStateSub.remove();
+      if (channel) supabase.removeChannel(channel);
     };
   }, [resolvedId]);
 
-  // ── Pan 제스처 (기존 드로잉 로직 유지 + 좌표 수집 추가) ────
+  // ── Pan 제스처 (기존 드로잉 로직 유지 + select 도구일 때 아이템 이동 추가) ──
   const pan = Gesture.Pan()
     .runOnJS(true)
     .onBegin((e) => {
+      if (tool === 'select') {
+        const hit = hitTestItem(itemsRef.current, e.x, e.y);
+        if (hit) {
+          // 원인 추적용: 선택된 아이템의 itemId가 실제로 채워져 있는지 매번 확인
+          console.log(`[realtime] 선택됨 — tempId=${hit.tempId} itemId=${hit.itemId} type=${hit.type}`);
+          setSelectedId(hit.tempId);
+          dragRef.current = { tempId: hit.tempId, itemId: hit.itemId, origItem: hit };
+        } else {
+          setSelectedId(null);
+          dragRef.current = null;
+        }
+        return;
+      }
       if (tool !== 'brush') return;
       const p = Skia.Path.Make();
       p.moveTo(e.x, e.y);
@@ -174,6 +570,17 @@ export default function BoardEditorScreen() {
       activePointsRef.current = [{ x: e.x, y: e.y }];
     })
     .onUpdate((e) => {
+      if (tool === 'select') {
+        const d = dragRef.current;
+        if (!d) return;
+        const origBox = getItemBox(d.origItem);
+        if (!origBox) return;
+        const nx = origBox.x + e.translationX;
+        const ny = origBox.y + e.translationY;
+        // 60fps 로컬 렌더 + throttle된 서버 전송은 handleItemLiveChange가 공통으로 처리
+        handleItemLiveChange(d.tempId, { ...origBox, x: nx, y: ny });
+        return;
+      }
       if (tool !== 'brush') return;
       activePointsRef.current.push({ x: e.x, y: e.y });
       setActivePath((prev) => {
@@ -182,7 +589,30 @@ export default function BoardEditorScreen() {
         return prev.copy();
       });
     })
-    .onEnd(() => {
+    .onEnd((e) => {
+      if (tool === 'select') {
+        const d = dragRef.current;
+        dragRef.current = null;
+        const moved = Math.abs(e.translationX) > 1 || Math.abs(e.translationY) > 1;
+        if (d && moved) {
+          if (!d.itemId) {
+            console.warn(`[realtime] itemId 없음 — 이동 확정 전송 스킵 (tempId=${d.tempId}, type=${d.origItem.type})`);
+          } else {
+            // throttle에 밀려있던 오래된 전송은 버리고, 지금 이 최종 위치를 확정 전송한다
+            cancelThrottle();
+            const origBox = getItemBox(d.origItem);
+            if (origBox) {
+              const finalItem = withPosition(d.origItem, origBox.x + e.translationX, origBox.y + e.translationY);
+              const data = getPersistData(finalItem);
+              if (data) {
+                markLocalSend(d.itemId);
+                updateBoardItem(d.itemId, data);
+              }
+            }
+          }
+        }
+        return;
+      }
       if (tool !== 'brush') return;
       const pts = activePointsRef.current;
       if (pts.length > 0) {
@@ -192,14 +622,14 @@ export default function BoardEditorScreen() {
           size: brushSize,
         };
         const tempId = `${Date.now()}-${Math.random()}`;
-        setStrokeEntries((prev) => [...prev, { tempId, stroke: newStroke, itemId: null }]);
+        setItems((prev) => [...prev, { tempId, itemId: null, type: 'stroke', stroke: newStroke }]);
 
         // 획 하나가 끝나는 즉시 board_items에 저장 → 다른 사람 화면엔 realtime 구독으로 반영됨
         if (id !== 'new' && authorIdRef.current) {
           insertStrokeItem(resolvedId, authorIdRef.current, newStroke).then((itemId) => {
             if (!itemId) return;
-            setStrokeEntries((prev) =>
-              prev.map((e) => (e.tempId === tempId ? { ...e, itemId } : e)),
+            setItems((prev) =>
+              prev.map((it) => (it.tempId === tempId ? { ...it, itemId } : it)),
             );
           });
         }
@@ -217,9 +647,9 @@ export default function BoardEditorScreen() {
     }
   }
 
-  // ── 실행취소 ──────────────────────────────────────────────
+  // ── 실행취소 (가장 최근 항목 하나 제거 — 종류 구분 없음) ────
   function handleUndo() {
-    setStrokeEntries((prev) => {
+    setItems((prev) => {
       if (prev.length === 0) return prev;
       const last = prev[prev.length - 1];
       if (last.itemId) deleteBoardItem(last.itemId);
@@ -227,18 +657,232 @@ export default function BoardEditorScreen() {
     });
   }
 
-  // ── 저장 (획은 이미 그릴 때마다 저장됨 — 여기서는 보드의 마지막 수정일만 갱신) ──
-  async function handleSave() {
-    setSaveLabel('저장 중...');
-    try {
-      if (id !== 'new') {
-        await supabase.from('boards').update({ board_date: todayISODate() }).eq('id', resolvedId);
-      }
-      setSaveLabel('저장됨 ✓');
-      setTimeout(() => setSaveLabel('저장'), 2000);
-    } catch {
-      setSaveLabel('저장');
+  // ── 사진 추가: 갤러리에서 선택 → 로컬에 바로 배치 → Storage 업로드 → board_items에 저장 ──
+  async function handleAddPhoto() {
+    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!perm.granted) {
+      Alert.alert('권한 필요', '사진을 추가하려면 갤러리 접근 권한이 필요해요.');
+      return;
     }
+
+    const result = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ['images'],
+      quality: 0.8,
+    });
+    if (result.canceled || result.assets.length === 0) return;
+
+    const asset = result.assets[0];
+
+    // 원본 비율을 유지하면서 캔버스에 적당히 들어오는 기본 크기로 배치
+    const maxSize = 220;
+    const ratio = asset.width && asset.height ? asset.width / asset.height : 1;
+    const width = ratio >= 1 ? maxSize : maxSize * ratio;
+    const height = ratio >= 1 ? maxSize / ratio : maxSize;
+
+    const tempId = `${Date.now()}-${Math.random()}`;
+    // 업로드가 끝나기 전에도 로컬 파일 uri로 바로 캔버스에 그려서(낙관적 렌더) 기존 획 저장 방식과 동일하게 동작
+    const localMedia: MediaData = { source: asset.uri, x: 80, y: 160, width, height, rotation: 0 };
+    setItems((prev) => [...prev, { tempId, itemId: null, type: 'photo', media: localMedia }]);
+
+    if (id === 'new' || !authorIdRef.current) return; // 'new' 보드는 저장 대상 board_id가 없음(기존 획 정책과 동일)
+
+    const remoteUrl = await uploadBoardPhoto(resolvedId, asset.uri, asset.mimeType);
+    if (!remoteUrl) return; // 업로드 실패 시 로컬 미리보기만 남고, 새로고침하면 사라짐
+
+    // 업로드 대기 중 사용자가 옮겼을 수 있으니, 저장 직전에 현재 위치를 다시 읽어온다(드래그 결과가 덮이지 않게)
+    const current = itemsRef.current.find((it) => it.tempId === tempId);
+    const latestMedia = current && current.type === 'photo' ? current.media : localMedia;
+    const finalMedia: MediaData = { ...latestMedia, source: remoteUrl };
+
+    const itemId = await insertPhotoItem(resolvedId, authorIdRef.current, finalMedia);
+    if (!itemId) return;
+    setItems((prev) =>
+      prev.map((it) =>
+        it.tempId === tempId ? { ...it, itemId, media: { ...(it.type === 'photo' ? it.media : finalMedia), source: remoteUrl } } : it,
+      ),
+    );
+  }
+
+  // ── 스티커 추가: 로컬 번들 이미지라 업로드 없이 바로 저장 ──
+  async function handleAddSticker(stickerKey: string) {
+    // 원본 비율을 유지하면서 배치 (정사각형으로 강제하면 잘려 보임)
+    const maxSize = 130;
+    let width = maxSize;
+    let height = maxSize;
+    const source = resolveSticker(stickerKey);
+    if (source) {
+      const resolved = Image.resolveAssetSource(source);
+      if (resolved?.width && resolved?.height) {
+        const ratio = resolved.width / resolved.height;
+        if (ratio >= 1) {
+          width = maxSize;
+          height = maxSize / ratio;
+        } else {
+          width = maxSize * ratio;
+          height = maxSize;
+        }
+      }
+    }
+
+    const localMedia: MediaData = { source: stickerKey, x: 100, y: 180, width, height, rotation: 0 };
+    const tempId = `${Date.now()}-${Math.random()}`;
+    setItems((prev) => [...prev, { tempId, itemId: null, type: 'sticker', media: localMedia }]);
+    setStickerPickerOpen(false);
+    setTool('select');
+
+    if (id === 'new' || !authorIdRef.current) return;
+
+    const itemId = await insertStickerItem(resolvedId, authorIdRef.current, localMedia);
+    if (!itemId) return;
+    setItems((prev) => prev.map((it) => (it.tempId === tempId ? { ...it, itemId } : it)));
+  }
+
+  // ── 텍스트 편집기에서 '추가'/'저장' 눌렀을 때 ──
+  async function handleConfirmText() {
+    const content = draftContent.trim();
+    if (!content) {
+      setTextEditorOpen(false);
+      return;
+    }
+
+    if (textEditTempId) {
+      // 기존 텍스트 수정 — 위치/회전은 그대로, 내용/폰트/크기/색만 바꿈
+      const existing = items.find((it) => it.tempId === textEditTempId);
+      if (!existing || existing.type !== 'text') {
+        setTextEditorOpen(false);
+        return;
+      }
+      const newText: TextData = { ...existing.text, content, fontFamily: draftFontKey, fontSize: draftFontSize, color: draftColor };
+      setItems((prev) => prev.map((it) => (it.tempId === textEditTempId ? { ...it, text: newText } : it)));
+      setTextEditorOpen(false);
+      if (existing.itemId) {
+        markLocalSend(existing.itemId);
+        updateBoardItem(existing.itemId, newText);
+      }
+      return;
+    }
+
+    // 새 텍스트 추가 — 스티커처럼 업로드 없이 바로 저장
+    const newText: TextData = {
+      content, fontFamily: draftFontKey, fontSize: draftFontSize, color: draftColor,
+      x: 100, y: 200, rotation: 0,
+    };
+    const tempId = `${Date.now()}-${Math.random()}`;
+    setItems((prev) => [...prev, { tempId, itemId: null, type: 'text', text: newText }]);
+    setTextEditorOpen(false);
+    setTool('select');
+
+    if (id === 'new' || !authorIdRef.current) return;
+
+    const itemId = await insertTextItem(resolvedId, authorIdRef.current, newText);
+    if (!itemId) return;
+    setItems((prev) => prev.map((it) => (it.tempId === tempId ? { ...it, itemId } : it)));
+  }
+
+  function handleDeleteEditingText() {
+    if (!textEditTempId) return;
+    setItems((prev) => {
+      const target = prev.find((it) => it.tempId === textEditTempId);
+      if (target?.itemId) deleteBoardItem(target.itemId);
+      return prev.filter((it) => it.tempId !== textEditTempId);
+    });
+    setTextEditorOpen(false);
+    setSelectedId(null);
+  }
+
+  // ── 제스처 중 서버 전송 throttle (로컬 렌더는 매 프레임, DB 전송은 최대 REALTIME_SEND_THROTTLE_MS 간격) ──
+  // 이동/리사이즈/회전 전부 이 하나의 throttle을 공유 — 한 번에 제스처 하나만 진행되므로 충분함
+  const throttleRef = useRef<{
+    lastSent: number;
+    timer: ReturnType<typeof setTimeout> | null;
+    pending: { itemId: string; data: MediaData | TextData } | null;
+  }>({ lastSent: 0, timer: null, pending: null });
+
+  function flushThrottle() {
+    const t = throttleRef.current;
+    if (t.timer) { clearTimeout(t.timer); t.timer = null; }
+    if (!t.pending) return;
+    const { itemId, data } = t.pending;
+    t.pending = null;
+    t.lastSent = Date.now();
+    markLocalSend(itemId);
+    updateBoardItem(itemId, data);
+  }
+  function throttledSend(itemId: string, data: MediaData | TextData) {
+    const t = throttleRef.current;
+    t.pending = { itemId, data };
+    const elapsed = Date.now() - t.lastSent;
+    if (elapsed >= REALTIME_SEND_THROTTLE_MS) {
+      flushThrottle();
+    } else if (!t.timer) {
+      t.timer = setTimeout(flushThrottle, REALTIME_SEND_THROTTLE_MS - elapsed);
+    }
+  }
+  // 제스처가 끝나 확정 전송을 직접 할 때는 그 전에 밀린(오래된) throttle 전송을 취소해야
+  // 확정 전송 뒤에 stale 데이터가 늦게 도착해 덮어쓰는 일이 없다
+  function cancelThrottle() {
+    const t = throttleRef.current;
+    if (t.timer) { clearTimeout(t.timer); t.timer = null; }
+    t.pending = null;
+  }
+
+  // ── 선택된 아이템 이동/리사이즈/회전 (핸들 드래그 중 실시간 반영 + 끝나면 저장) ──
+  // 리사이즈는 사진·스티커는 width/height를, 텍스트는 fontSize를 같은 배율로 바꾼다
+  // 제스처 진행 중에도(끝나기 전에도) throttle된 속도로 서버에 전송해 다른 참여자가 실시간으로 따라오게 한다
+  function handleItemLiveChange(tempId: string, nextBox: Box) {
+    const current = itemsRef.current.find((it) => it.tempId === tempId);
+    if (!current) return;
+
+    let nextItem: CanvasItem;
+    if (current.type === 'text') {
+      const oldBox = estimateTextBox(current.text);
+      const scale = oldBox.width > 0 ? nextBox.width / oldBox.width : 1;
+      const fontSize = Math.min(Math.max(current.text.fontSize * scale, 10), 140);
+      const scaled: TextData = { ...current.text, fontSize, rotation: nextBox.rotation };
+      const newBox = estimateTextBox(scaled);
+      const cx = nextBox.x + nextBox.width / 2;
+      const cy = nextBox.y + nextBox.height / 2;
+      nextItem = { ...current, text: { ...scaled, x: cx - newBox.width / 2, y: cy - newBox.height / 2 } };
+    } else if (current.type === 'photo' || current.type === 'sticker') {
+      nextItem = { ...current, media: { ...current.media, ...nextBox } };
+    } else {
+      return;
+    }
+
+    setItems((prev) => prev.map((it) => (it.tempId === tempId ? nextItem : it)));
+
+    if (current.itemId) {
+      const data = getPersistData(nextItem);
+      if (data) throttledSend(current.itemId, data);
+    } else {
+      // itemId가 없으면(아직 insert 응답을 못 받은 로컬 전용 항목) 서버로 보낼 대상이 없어 조용히 스킵됨 — 원인 추적용 로그
+      console.warn(`[realtime] itemId 없음 — 실시간 전송 스킵 (tempId=${tempId}, type=${current.type})`);
+    }
+  }
+  function handleItemCommit(tempId: string) {
+    cancelThrottle();
+    const current = itemsRef.current.find((it) => it.tempId === tempId);
+    if (!current) return;
+    if (!current.itemId) {
+      console.warn(`[realtime] itemId 없음 — 확정 전송 스킵 (tempId=${tempId}, type=${current.type})`);
+      return;
+    }
+    const data = getPersistData(current);
+    if (data) {
+      markLocalSend(current.itemId);
+      updateBoardItem(current.itemId, data);
+    }
+  }
+
+  const selectedItem = selectedId ? items.find((it) => it.tempId === selectedId) : undefined;
+  const selectedBox = selectedItem ? getItemBox(selectedItem) : null;
+
+  // ── 저장 버튼 — 획/사진/스티커/텍스트는 이미 만들 때마다 저장되므로 여기선 확인 피드백만 보여줌
+  // board_date는 캘린더 기능에서 "이 보드가 며칠자인지"를 나타내는 고정값이라, 저장할 때마다 오늘 날짜로
+  // 덮어쓰면 안 됨(과거 날짜로 만든 보드를 편집하면 캘린더 표시가 오늘로 밀려버림) → 여기서 갱신하지 않음
+  function handleSave() {
+    setSaveLabel('저장됨 ✓');
+    setTimeout(() => setSaveLabel('저장'), 2000);
   }
 
   return (
@@ -251,16 +895,15 @@ export default function BoardEditorScreen() {
             <FontAwesome name="chevron-left" size={16} color={colors.textDark} />
           </Pressable>
 
-          <View style={styles.topUndoRedo}>
+          <Text style={styles.topTitle} numberOfLines={1}>{boardTitle}</Text>
+
+          <View style={styles.topRight}>
             <Pressable style={styles.iconBtn} onPress={handleUndo}>
               <FontAwesome name="undo" size={15} color={colors.textDark} />
             </Pressable>
             <Pressable style={styles.iconBtn}>
               <FontAwesome name="repeat" size={15} color={colors.textDark} />
             </Pressable>
-          </View>
-
-          <View style={styles.topRight}>
             {/* 저장 버튼 (실제 동작) */}
             <Pressable
               style={[
@@ -278,73 +921,35 @@ export default function BoardEditorScreen() {
           </View>
         </View>
 
-        {/* ══ 메인 (왼쪽 툴바 + 캔버스) ═══════════════════════ */}
+        {/* ══ 메인 (캔버스 + 플로팅 툴 레일 + 도구 시트) ═══════ */}
         <View style={styles.main}>
 
-          {/* 왼쪽 세로 툴바 */}
-          <View style={styles.leftBar}>
-            <View style={styles.leftBarCard}>
-              <ToolBtn icon="mouse-pointer" active={tool === 'select'} onPress={() => setTool('select')} />
-              <ToolBtn icon="pencil"        active={tool === 'brush'}  onPress={() => setTool('brush')} />
-              <ToolBtn icon="eraser"        active={tool === 'eraser'} onPress={() => setTool('eraser')} />
-              <ToolBtn icon="font"          active={tool === 'text'}   onPress={() => setTool('text')} />
-              <ToolBtn icon="smile-o"       active={tool === 'sticker'} onPress={() => setTool('sticker')} />
-              <ToolBtn icon="square-o"      active={tool === 'shape'}  onPress={() => setTool('shape')} />
-
-              <View style={styles.tbDivider} />
-
-              {/* 색상 팔레트 */}
-              {PALETTE.map((c) => (
-                <Pressable
-                  key={c}
-                  onPress={() => setBrushColor(c)}
-                  style={[
-                    styles.colorDot,
-                    { backgroundColor: c },
-                    brushColor === c && styles.colorDotSelected,
-                  ]}
-                />
-              ))}
-
-              <View style={styles.tbDivider} />
-
-              {/* 굵기 프리셋 */}
-              {SIZES.map((s) => (
-                <Pressable
-                  key={s}
-                  style={[styles.sizeBtn, brushSize === s && styles.sizeBtnActive]}
-                  onPress={() => setBrushSize(s)}
-                >
-                  <View style={[
-                    styles.sizeDot,
-                    {
-                      width: s + 4, height: s + 4, borderRadius: (s + 4) / 2,
-                      backgroundColor: brushSize === s ? brushColor : colors.textSub,
-                    },
-                  ]} />
-                </Pressable>
-              ))}
-            </View>
-          </View>
-
-          {/* 드로잉 캔버스 */}
+          {/* 드로잉 캔버스 (전체 폭) */}
           <GestureDetector gesture={pan}>
             <Canvas style={styles.canvas}>
               {/* 모눈 격자 배경 */}
               <Path path={gridPath} color="#E4E9E4" style="stroke" strokeWidth={0.6} />
 
-              {/* 저장된 획 (StrokeData → SkPath 변환 후 렌더) */}
-              {renderedStrokes.map((s, i) => (
-                <Path
-                  key={i}
-                  path={s.skPath}
-                  color={s.color}
-                  style="stroke"
-                  strokeWidth={s.size}
-                  strokeCap="round"
-                  strokeJoin="round"
-                />
-              ))}
+              {/* 저장된 획+사진+스티커+텍스트를 생성 순서(z-order) 그대로 렌더 */}
+              {renderedItems.map((it) => {
+                if (it.type === 'stroke') {
+                  return (
+                    <Path
+                      key={it.key}
+                      path={it.skPath}
+                      color={it.color}
+                      style="stroke"
+                      strokeWidth={it.size}
+                      strokeCap="round"
+                      strokeJoin="round"
+                    />
+                  );
+                }
+                if (it.type === 'text') {
+                  return <TextLayer key={it.key} text={it.text} />;
+                }
+                return <MediaLayer key={it.key} type={it.type} media={it.media} />;
+              })}
 
               {/* 현재 그리는 중인 획 */}
               {activePath && (
@@ -359,21 +964,220 @@ export default function BoardEditorScreen() {
               )}
             </Canvas>
           </GestureDetector>
+
+          {/* 선택된 아이템의 테두리 + 리사이즈/회전(+텍스트면 수정) 핸들 (select 도구일 때만) */}
+          {tool === 'select' && selectedId && selectedBox && (
+            <ItemHandles
+              box={selectedBox}
+              onLiveChange={(next) => handleItemLiveChange(selectedId, next)}
+              onCommit={() => handleItemCommit(selectedId)}
+              onEdit={selectedItem?.type === 'text' ? () => openTextEditorEdit(selectedItem) : undefined}
+            />
+          )}
+
+          {/* 캔버스 위에 뜨는 왼쪽 플로팅 툴 레일 (빠른 접근용) */}
+          <View style={styles.floatRail} pointerEvents="box-none">
+            <ToolBtn icon="mouse-pointer" active={tool === 'select'} onPress={() => setTool('select')} />
+            <ToolBtn icon="pencil"        active={tool === 'brush'}  onPress={() => setTool('brush')} />
+            <ToolBtn icon="eraser"        active={tool === 'eraser'} onPress={() => setTool('eraser')} />
+            <ToolBtn icon="font"          active={tool === 'text'}   onPress={openTextEditorCreate} />
+            <ToolBtn icon="smile-o"       active={tool === 'sticker'} onPress={openStickerPicker} />
+            <ToolBtn icon="square-o"      active={tool === 'shape'}  onPress={() => setTool('shape')} />
+
+            <View style={styles.tbDivider} />
+
+            {/* 사진 추가 — 모드가 아니라 즉시 실행되는 동작이라 tool 상태와는 별개 */}
+            <ToolBtn icon="image" onPress={handleAddPhoto} />
+
+            <View style={styles.tbDivider} />
+
+            {/* 빠른 색상 선택(검정/기본 그린) — 전체 팔레트는 하단 '도구' 시트에 있음 */}
+            <Pressable
+              onPress={() => setBrushColor('#222222')}
+              style={[styles.colorDot, { backgroundColor: '#222222' }, brushColor === '#222222' && styles.colorDotSelected]}
+            />
+            <Pressable
+              onPress={() => setBrushColor(colors.primary)}
+              style={[styles.colorDot, { backgroundColor: colors.primary }, brushColor === colors.primary && styles.colorDotSelected]}
+            />
+          </View>
+
+          {/* 하단에서 올라오는 '도구' 시트 (전체 팔레트 + 도구 라벨 + 굵기) */}
+          {toolsOpen && (
+            <View style={styles.sheet}>
+              <View style={styles.sheetHandle} />
+              <Text style={styles.sheetTitle}>도구</Text>
+
+              <View style={styles.toolGrid}>
+                {TOOL_META.map((t) => (
+                  <Pressable
+                    key={t.key}
+                    style={[styles.toolCard, tool === t.key && styles.toolCardActive]}
+                    onPress={() => {
+                      if (t.key === 'sticker') openStickerPicker();
+                      else if (t.key === 'text') openTextEditorCreate();
+                      else setTool(t.key);
+                    }}
+                  >
+                    <FontAwesome name={t.icon} size={16} color={tool === t.key ? colors.primaryDark : colors.textSub} />
+                    <Text style={[styles.toolCardText, tool === t.key && styles.toolCardTextActive]}>{t.label}</Text>
+                  </Pressable>
+                ))}
+              </View>
+
+              <Text style={styles.sheetLabel}>색상</Text>
+              <View style={styles.paletteRow}>
+                {PALETTE.map((c) => (
+                  <Pressable
+                    key={c}
+                    onPress={() => setBrushColor(c)}
+                    style={[styles.paletteDot, { backgroundColor: c }, brushColor === c && styles.paletteDotSelected]}
+                  />
+                ))}
+              </View>
+
+              <View style={styles.brushRow}>
+                <Text style={styles.sheetLabel}>브러시 크기</Text>
+                <Text style={styles.brushValue}>{brushSize}px</Text>
+              </View>
+              <View style={styles.brushTrack}>
+                <View style={[styles.brushFill, { width: `${brushPct}%` }]} />
+              </View>
+              <View style={styles.brushBtnRow}>
+                <Pressable style={styles.brushBtn} onPress={brushDown}>
+                  <Text style={styles.brushBtnText}>얇게</Text>
+                </Pressable>
+                <Pressable style={[styles.brushBtn, styles.brushBtnPrimary]} onPress={brushUp}>
+                  <Text style={[styles.brushBtnText, styles.brushBtnTextPrimary]}>굵게</Text>
+                </Pressable>
+              </View>
+            </View>
+          )}
+
+          {/* 하단에서 올라오는 '스티커' 피커 시트 (카테고리 탭 + 그리드) */}
+          {stickerPickerOpen && (
+            <View style={styles.sheet}>
+              <View style={styles.sheetHandle} />
+              <View style={styles.sheetHeaderRow}>
+                <Text style={styles.sheetTitle}>스티커</Text>
+                <Pressable onPress={() => setStickerPickerOpen(false)} hitSlop={8} style={styles.sheetCloseBtn}>
+                  <FontAwesome name="times" size={16} color={colors.textSub} />
+                </Pressable>
+              </View>
+
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.categoryRow}>
+                {STICKER_CATEGORIES.map((cat) => (
+                  <Pressable
+                    key={cat.key}
+                    style={[styles.categoryTab, stickerCategory === cat.key && styles.categoryTabActive]}
+                    onPress={() => setStickerCategory(cat.key)}
+                  >
+                    <Text style={[styles.categoryTabText, stickerCategory === cat.key && styles.categoryTabTextActive]}>
+                      {cat.label}
+                    </Text>
+                  </Pressable>
+                ))}
+              </ScrollView>
+
+              <ScrollView style={styles.stickerGridScroll}>
+                <View style={styles.stickerGrid}>
+                  {activeCategory?.stickers.map((s) => (
+                    <Pressable key={s.key} style={styles.stickerCell} onPress={() => handleAddSticker(s.key)}>
+                      <Image source={s.source} style={styles.stickerThumb} resizeMode="contain" />
+                    </Pressable>
+                  ))}
+                </View>
+              </ScrollView>
+            </View>
+          )}
+
+          {/* 하단에서 올라오는 '텍스트' 편집기 시트 (새로 추가 / 기존 텍스트 수정 공용) */}
+          {textEditorOpen && (
+            <View style={styles.sheet}>
+              <View style={styles.sheetHandle} />
+              <View style={styles.sheetHeaderRow}>
+                <Text style={styles.sheetTitle}>{textEditTempId ? '텍스트 수정' : '텍스트 추가'}</Text>
+                <Pressable onPress={() => setTextEditorOpen(false)} hitSlop={8} style={styles.sheetCloseBtn}>
+                  <FontAwesome name="times" size={16} color={colors.textSub} />
+                </Pressable>
+              </View>
+
+              <TextInput
+                style={[
+                  styles.textDraftInput,
+                  { fontFamily: resolveRNFontFamily(draftFontKey), fontSize: Math.min(draftFontSize, 32), color: draftColor },
+                ]}
+                placeholder="문구를 입력하세요"
+                placeholderTextColor={colors.textLight}
+                value={draftContent}
+                onChangeText={(v) => v.length <= 40 && setDraftContent(v)}
+                maxLength={40}
+                autoFocus
+              />
+
+              <Text style={styles.sheetLabel}>폰트</Text>
+              <View style={styles.fontRow}>
+                {TEXT_FONTS.map((f) => (
+                  <Pressable
+                    key={f.key}
+                    style={[styles.fontPill, draftFontKey === f.key && styles.fontPillActive]}
+                    onPress={() => setDraftFontKey(f.key)}
+                  >
+                    <Text style={[{ fontFamily: f.rnFontFamily, fontSize: 13 }, draftFontKey === f.key ? styles.fontPillTextActive : styles.fontPillText]}>
+                      {f.label}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+
+              <View style={styles.brushRow}>
+                <Text style={styles.sheetLabel}>크기</Text>
+                <Text style={styles.brushValue}>{draftFontSize}px</Text>
+              </View>
+              <View style={styles.brushBtnRow}>
+                <Pressable style={styles.brushBtn} onPress={() => setDraftFontSize((s) => Math.max(12, s - 4))}>
+                  <Text style={styles.brushBtnText}>작게</Text>
+                </Pressable>
+                <Pressable style={[styles.brushBtn, styles.brushBtnPrimary]} onPress={() => setDraftFontSize((s) => Math.min(72, s + 4))}>
+                  <Text style={[styles.brushBtnText, styles.brushBtnTextPrimary]}>크게</Text>
+                </Pressable>
+              </View>
+
+              <Text style={[styles.sheetLabel, { marginTop: spacing.md }]}>색상</Text>
+              <View style={styles.paletteRow}>
+                {PALETTE.map((c) => (
+                  <Pressable
+                    key={c}
+                    onPress={() => setDraftColor(c)}
+                    style={[styles.paletteDot, { backgroundColor: c }, draftColor === c && styles.paletteDotSelected]}
+                  />
+                ))}
+              </View>
+
+              <View style={[styles.brushBtnRow, { marginTop: spacing.lg }]}>
+                {textEditTempId && (
+                  <Pressable style={styles.deleteTextBtn} onPress={handleDeleteEditingText}>
+                    <Text style={styles.deleteTextBtnText}>삭제</Text>
+                  </Pressable>
+                )}
+                <Pressable style={[styles.brushBtn, styles.brushBtnPrimary]} onPress={handleConfirmText}>
+                  <Text style={[styles.brushBtnText, styles.brushBtnTextPrimary]}>{textEditTempId ? '저장' : '추가'}</Text>
+                </Pressable>
+              </View>
+            </View>
+          )}
         </View>
 
         {/* ══ 하단 바 ══════════════════════════════════════════ */}
         <View style={styles.bottomBar}>
           <View style={styles.pageNav}>
-            <Pressable style={styles.iconBtn}>
-              <FontAwesome name="chevron-left" size={13} color={colors.textSub} />
-            </Pressable>
             <Text style={styles.pageText}>1 / 1</Text>
-            <Pressable style={styles.iconBtn}>
-              <FontAwesome name="chevron-right" size={13} color={colors.textSub} />
-            </Pressable>
           </View>
-          <Pressable style={styles.addPageBtn}>
-            <FontAwesome name="plus" size={13} color={colors.white} />
+          <Pressable
+            style={styles.toolsToggleBtn}
+            onPress={() => { setStickerPickerOpen(false); setTextEditorOpen(false); setToolsOpen((v) => !v); }}
+          >
+            <Text style={styles.toolsToggleText}>{toolsOpen ? '도구 닫기' : '도구'}</Text>
           </Pressable>
         </View>
 
@@ -384,7 +1188,7 @@ export default function BoardEditorScreen() {
 
 // ── 스타일 ────────────────────────────────────────────────────
 const styles = StyleSheet.create({
-  safeArea: { flex: 1, backgroundColor: '#F5F5F0' },
+  safeArea: { flex: 1, backgroundColor: colors.white },
 
   topBar: {
     flexDirection: 'row', alignItems: 'center',
@@ -392,13 +1196,13 @@ const styles = StyleSheet.create({
     backgroundColor: colors.white,
     borderBottomWidth: 1, borderBottomColor: colors.grayLine,
   },
-  topUndoRedo: { flex: 1, flexDirection: 'row', justifyContent: 'center' },
+  topTitle: { flex: 1, fontSize: 14.5, fontWeight: '700', color: colors.textDark, marginLeft: spacing.xs },
   topRight: { flexDirection: 'row', alignItems: 'center', gap: 2 },
   iconBtn: { padding: spacing.sm },
 
   /* 저장 버튼 */
   saveBtn: {
-    backgroundColor: colors.primary,
+    backgroundColor: colors.primaryDark,
     borderRadius: radius.full,
     paddingHorizontal: 14, paddingVertical: 5,
   },
@@ -406,12 +1210,12 @@ const styles = StyleSheet.create({
   saveBtnText: { color: colors.white, fontSize: 13, fontWeight: '600' },
 
   /* 메인 */
-  main: { flex: 1, flexDirection: 'row' },
+  main: { flex: 1 },
 
-  /* 왼쪽 툴바 */
-  leftBar: { width: 56, paddingVertical: spacing.md, paddingLeft: spacing.sm },
-  leftBarCard: {
-    backgroundColor: colors.white, borderRadius: radius.lg,
+  /* 캔버스 위 플로팅 툴 레일 */
+  floatRail: {
+    position: 'absolute', left: spacing.sm + 2, top: spacing.md,
+    width: 48, backgroundColor: colors.white, borderRadius: radius.lg,
     paddingVertical: spacing.sm, paddingHorizontal: 6,
     alignItems: 'center', gap: 2,
     shadowColor: '#000', shadowOffset: { width: 0, height: 2 },
@@ -422,12 +1226,106 @@ const styles = StyleSheet.create({
   tbDivider: { width: 24, height: 1, backgroundColor: colors.grayLine, marginVertical: 4 },
   colorDot: { width: 20, height: 20, borderRadius: 10, marginVertical: 2 },
   colorDotSelected: { borderWidth: 2.5, borderColor: colors.textDark, transform: [{ scale: 1.15 }] },
-  sizeBtn: { width: 34, height: 28, alignItems: 'center', justifyContent: 'center', borderRadius: radius.sm },
-  sizeBtnActive: { backgroundColor: colors.bgSoft },
-  sizeDot: {},
 
   /* 캔버스 */
-  canvas: { flex: 1, backgroundColor: '#FAFAF8' },
+  canvas: { flex: 1, backgroundColor: colors.white },
+
+  /* 선택된 아이템 테두리 + 핸들 */
+  selectionBox: {
+    position: 'absolute',
+    borderWidth: 1.5, borderColor: colors.primaryDark, borderStyle: 'dashed',
+  },
+  handle: {
+    position: 'absolute', width: 22, height: 22, borderRadius: 11,
+    backgroundColor: colors.white, borderWidth: 2, borderColor: colors.primaryDark,
+  },
+  rotateHandle: {
+    backgroundColor: colors.primaryDark, alignItems: 'center', justifyContent: 'center',
+  },
+
+  /* 하단에서 올라오는 시트 (도구 / 스티커 / 텍스트 공용) */
+  sheet: {
+    position: 'absolute', left: 0, right: 0, bottom: 0,
+    backgroundColor: colors.white,
+    borderTopLeftRadius: radius.lg + 6, borderTopRightRadius: radius.lg + 6,
+    paddingHorizontal: spacing.lg, paddingTop: spacing.sm, paddingBottom: spacing.lg,
+    maxHeight: '65%',
+    shadowColor: '#000', shadowOffset: { width: 0, height: -6 },
+    shadowOpacity: 0.12, shadowRadius: 16, elevation: 8,
+  },
+  sheetHandle: { width: 40, height: 4, borderRadius: 2, backgroundColor: colors.grayLine, alignSelf: 'center', marginBottom: spacing.sm },
+  sheetTitle: { fontSize: 15, fontWeight: '800', color: colors.textDark, textAlign: 'center', marginBottom: spacing.md },
+  sheetLabel: { fontSize: 13, fontWeight: '700', color: colors.textDark },
+  sheetHeaderRow: { position: 'relative' },
+  sheetCloseBtn: { position: 'absolute', top: 0, right: 0 },
+
+  toolGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs, marginBottom: spacing.md },
+  toolCard: {
+    flexBasis: '18%', flexGrow: 1,
+    borderRadius: radius.md, borderWidth: 1.4, borderColor: colors.grayLine,
+    paddingVertical: spacing.sm + 2, alignItems: 'center', gap: 6,
+  },
+  toolCardActive: { backgroundColor: colors.bgSoft, borderColor: colors.primary },
+  toolCardText: { fontSize: 11, fontWeight: '700', color: colors.textSub },
+  toolCardTextActive: { color: colors.primaryDark },
+
+  paletteRow: { flexDirection: 'row', gap: spacing.sm, marginTop: spacing.sm, marginBottom: spacing.md },
+  paletteDot: { width: 28, height: 28, borderRadius: 14 },
+  paletteDotSelected: { borderWidth: 2.5, borderColor: colors.textDark, transform: [{ scale: 1.12 }] },
+
+  brushRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  brushValue: { fontSize: 12.5, fontWeight: '700', color: colors.primaryDark },
+  brushTrack: { height: 6, borderRadius: 3, backgroundColor: colors.grayLine, marginTop: spacing.sm, overflow: 'hidden' },
+  brushFill: { height: 6, borderRadius: 3, backgroundColor: colors.primary },
+  brushBtnRow: { flexDirection: 'row', gap: spacing.sm, marginTop: spacing.md },
+  brushBtn: {
+    flex: 1, height: 44, borderRadius: radius.md,
+    borderWidth: 1.4, borderColor: colors.grayLine,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  brushBtnPrimary: { backgroundColor: colors.primaryDark, borderColor: colors.primaryDark },
+  brushBtnText: { fontSize: 14, fontWeight: '700', color: colors.textDark },
+  brushBtnTextPrimary: { color: colors.white },
+
+  /* 스티커 피커 */
+  categoryRow: { flexGrow: 0, marginBottom: spacing.md },
+  categoryTab: {
+    paddingHorizontal: spacing.md, paddingVertical: spacing.xs + 2,
+    borderRadius: radius.full, backgroundColor: colors.bgSoft, marginRight: spacing.sm,
+  },
+  categoryTabActive: { backgroundColor: colors.primaryDark },
+  categoryTabText: { fontSize: 13, fontWeight: '700', color: colors.textSub },
+  categoryTabTextActive: { color: colors.white },
+
+  stickerGridScroll: { maxHeight: 240 },
+  stickerGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
+  stickerCell: {
+    width: 68, height: 68, borderRadius: radius.md,
+    borderWidth: 1, borderColor: colors.grayLine,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  stickerThumb: { width: 48, height: 48 },
+
+  /* 텍스트 편집기 */
+  textDraftInput: {
+    borderWidth: 1.4, borderColor: colors.grayLine, borderRadius: radius.md,
+    paddingHorizontal: spacing.md, paddingVertical: spacing.sm + 4,
+    marginBottom: spacing.md, backgroundColor: colors.bgSoft,
+  },
+  fontRow: { flexDirection: 'row', gap: spacing.sm, marginTop: spacing.sm, marginBottom: spacing.md, flexWrap: 'wrap' },
+  fontPill: {
+    paddingHorizontal: spacing.md, paddingVertical: spacing.sm,
+    borderRadius: radius.full, borderWidth: 1.4, borderColor: colors.grayLine,
+  },
+  fontPillActive: { backgroundColor: colors.bgSoft, borderColor: colors.primary },
+  fontPillText: { color: colors.textSub },
+  fontPillTextActive: { color: colors.primaryDark, fontWeight: '700' },
+  deleteTextBtn: {
+    flex: 1, height: 44, borderRadius: radius.md,
+    borderWidth: 1.4, borderColor: colors.danger,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  deleteTextBtnText: { fontSize: 14, fontWeight: '700', color: colors.danger },
 
   /* 하단 바 */
   bottomBar: {
@@ -436,7 +1334,15 @@ const styles = StyleSheet.create({
     backgroundColor: colors.white,
     borderTopWidth: 1, borderTopColor: colors.grayLine,
   },
-  pageNav: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
-  pageText: { fontSize: 13, color: colors.textSub, fontWeight: '500', minWidth: 32, textAlign: 'center' },
-  addPageBtn: { width: 30, height: 30, borderRadius: 15, backgroundColor: colors.primary, alignItems: 'center', justifyContent: 'center' },
+  pageNav: {
+    paddingHorizontal: spacing.md, paddingVertical: spacing.xs + 2,
+    borderRadius: radius.full, backgroundColor: colors.white,
+    borderWidth: 1, borderColor: colors.grayLine,
+  },
+  pageText: { fontSize: 12.5, color: colors.textSub, fontWeight: '700' },
+  toolsToggleBtn: {
+    paddingHorizontal: spacing.lg, paddingVertical: spacing.sm + 2,
+    borderRadius: radius.full, backgroundColor: colors.primaryDark,
+  },
+  toolsToggleText: { fontSize: 13.5, fontWeight: '700', color: colors.white },
 });

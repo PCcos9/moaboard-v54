@@ -1,7 +1,7 @@
 // 알림 화면 (스켈레톤)
+import { colors, spacing } from '@/constants/theme';
 import React from 'react';
 import { SafeAreaView, StyleSheet, Text, View } from 'react-native';
-import { colors, spacing } from '@/constants/theme';
 
 export default function NotificationsScreen() {
   return (
@@ -17,7 +17,7 @@ export default function NotificationsScreen() {
 }
 
 const styles = StyleSheet.create({
-  safeArea: { flex: 1, backgroundColor: colors.bgSoft },
+  safeArea: { flex: 1, backgroundColor: colors.white },
   header: {
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.md,

@@ -15,7 +15,7 @@ import { router, useLocalSearchParams } from 'expo-router';
 import FontAwesome from '@expo/vector-icons/FontAwesome';
 import { colors, radius, spacing } from '@/constants/theme';
 import { supabase } from '@/lib/supabase';
-import { todayISODate } from '@/utils/storage';
+import { formatDateLabel, todayISODate } from '@/utils/storage';
 
 type Privacy = 'public' | 'private';
 
@@ -59,7 +59,7 @@ function PrivacyOption({
 
 // ── 메인 화면 ─────────────────────────────────────────────────
 export default function CreateBoardScreen() {
-  const { groupId } = useLocalSearchParams<{ groupId?: string }>();
+  const { groupId, date } = useLocalSearchParams<{ groupId?: string; date?: string }>();
   const [boardName, setBoardName] = useState('');
   const [desc, setDesc] = useState('');
   const [privacy, setPrivacy] = useState<Privacy>('public');
@@ -96,7 +96,7 @@ export default function CreateBoardScreen() {
         title: boardName.trim(),
         group_id: groupId,
         created_by: userId,
-        board_date: todayISODate(),
+        board_date: date ?? todayISODate(),
       })
       .select()
       .single();
@@ -131,6 +131,14 @@ export default function CreateBoardScreen() {
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
       >
+        {/* 캘린더에서 특정 날짜를 골라 들어온 경우, 어떤 날짜로 저장될지 안내 */}
+        {date ? (
+          <View style={styles.dateHint}>
+            <FontAwesome name="calendar" size={12} color={colors.primaryDark} />
+            <Text style={styles.dateHintText}>{formatDateLabel(date)}로 저장돼요</Text>
+          </View>
+        ) : null}
+
         {/* ── 보드 표지 영역 ─────────────────────────────── */}
         <Pressable style={styles.coverArea}>
           <View style={styles.coverIconWrap}>
@@ -215,7 +223,7 @@ export default function CreateBoardScreen() {
 
 // ── 스타일 ────────────────────────────────────────────────────
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: colors.bgSoft },
+  container: { flex: 1, backgroundColor: colors.white },
   flex: { flex: 1 },
 
   /* 헤더 */
@@ -238,6 +246,14 @@ const styles = StyleSheet.create({
     gap: spacing.lg,
     paddingBottom: spacing.xl + spacing.lg,
   },
+
+  dateHint: {
+    flexDirection: 'row', alignItems: 'center', gap: spacing.xs,
+    alignSelf: 'flex-start',
+    backgroundColor: colors.bgSoft, borderRadius: radius.full,
+    paddingHorizontal: spacing.sm + 2, paddingVertical: spacing.xs + 2,
+  },
+  dateHintText: { fontSize: 12, fontWeight: '700', color: colors.primaryDark },
 
   /* 표지 영역 */
   coverArea: {
@@ -272,7 +288,7 @@ const styles = StyleSheet.create({
   inputWrap: {
     backgroundColor: colors.white,
     borderRadius: radius.md,
-    borderWidth: 1,
+    borderWidth: 1.4,
     borderColor: colors.grayLine,
     paddingHorizontal: spacing.md,
     paddingTop: spacing.md,
@@ -304,7 +320,7 @@ const styles = StyleSheet.create({
   },
   privacyCardSelected: {
     borderColor: colors.primary,
-    backgroundColor: '#F5FBF0',
+    backgroundColor: colors.bgSoft,
   },
   privacyIcon: {
     width: 36,
@@ -337,11 +353,11 @@ const styles = StyleSheet.create({
 
   /* 보드 만들기 버튼 */
   createBtn: {
-    backgroundColor: colors.primary,
+    backgroundColor: colors.primaryDark,
     borderRadius: radius.full,
     paddingVertical: spacing.md + 2,
     alignItems: 'center',
-    shadowColor: colors.primary,
+    shadowColor: colors.primaryDark,
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.28,
     shadowRadius: 8,
