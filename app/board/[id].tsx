@@ -78,16 +78,14 @@ function strokeToSkPath(stroke: StrokeData): SkPath {
   return p;
 }
 
-type Tool = 'select' | 'brush' | 'eraser' | 'text' | 'sticker' | 'shape';
+type Tool = 'select' | 'brush' | 'text' | 'sticker';
 
 // 하단 시트에서 보여줄 도구 카드(아이콘 + 라벨)
 const TOOL_META: { key: Tool; icon: React.ComponentProps<typeof FontAwesome>['name']; label: string }[] = [
   { key: 'select', icon: 'mouse-pointer', label: '선택' },
   { key: 'brush', icon: 'pencil', label: '펜' },
-  { key: 'eraser', icon: 'eraser', label: '지우개' },
   { key: 'text', icon: 'font', label: '텍스트' },
   { key: 'sticker', icon: 'smile-o', label: '스티커' },
-  { key: 'shape', icon: 'square-o', label: '도형' },
 ];
 
 // 캔버스 위 아이템의 위치/크기/회전 — 사진·스티커는 실제 값, 텍스트는 글자 수/폰트 크기로 추정한 값
@@ -972,10 +970,8 @@ export default function BoardEditorScreen() {
           <View style={styles.floatRail} pointerEvents="box-none">
             <ToolBtn icon="mouse-pointer" active={tool === 'select'} onPress={() => setTool('select')} />
             <ToolBtn icon="pencil"        active={tool === 'brush'}  onPress={() => setTool('brush')} />
-            <ToolBtn icon="eraser"        active={tool === 'eraser'} onPress={() => setTool('eraser')} />
             <ToolBtn icon="font"          active={tool === 'text'}   onPress={openTextEditorCreate} />
             <ToolBtn icon="smile-o"       active={tool === 'sticker'} onPress={openStickerPicker} />
-            <ToolBtn icon="square-o"      active={tool === 'shape'}  onPress={() => setTool('shape')} />
 
             <View style={styles.tbDivider} />
 
