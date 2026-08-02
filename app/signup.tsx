@@ -12,7 +12,6 @@ import {
   View,
 } from 'react-native';
 import { router } from 'expo-router';
-import FontAwesome from '@expo/vector-icons/FontAwesome';
 import { colors, radius, spacing } from '@/constants/theme';
 import { supabase } from '@/lib/supabase';
 import { ensureProfile } from '@/lib/profile';
