@@ -14,6 +14,7 @@
 | 03 | `03_group_members.sql` | 00 |
 | 04 | `04_boards.sql` | 00, 03 |
 | 05 | `05_board_items.sql` | 00, 04 |
+| 06 | `06_realtime.sql` | 05 |
 
 각 파일은 정책 생성 + `enable row level security`까지 포함한다. `enable`은 항상 파일의 **마지막 줄**이다 — 정책 없이 RLS만 켜면 그 순간 모든 접근이 막힌다.
 
@@ -28,7 +29,7 @@
 - **무한 재귀** — `group_members` 정책 안에서 `group_members`를 서브쿼리하면 재귀한다. `is_group_member()`가 `SECURITY DEFINER`로 RLS를 우회하기 때문에 이게 성립한다.
 - **`author_id`는 소유권이 아니다** — `board_items`의 UPDATE/DELETE를 `author_id = auth.uid()`로 걸면 남이 만든 스티커를 못 옮기게 되어 협업이 깨진다. 전부 `is_board_member(board_id)` 체인으로만 판정한다.
 - **`groups` SELECT의 `created_by` 절** — 이게 없으면 그룹 생성 시 `insert→select`가 0행을 받아 100% 실패한다. `group_members` INSERT는 그 다음 단계라 아직 멤버가 아니기 때문.
-- **Realtime** — SELECT 정책을 그대로 평가한다. DELETE 이벤트는 `payload.old`로 판정하는데, `board_items`가 `REPLICA IDENTITY FULL`이라 `old`에 `board_id`가 실려 통과한다. 이 설정을 끄면 실시간 삭제 동기화가 깨진다.
+- **Realtime** — SELECT 정책을 그대로 평가한다. DELETE 이벤트는 `payload.old`로 판정하는데, `board_items`가 `REPLICA IDENTITY FULL`이라 `old`에 `board_id`가 실려 통과한다. 이 설정을 끄면 실시간 삭제 동기화가 깨진다. 이 설정과 publication 등록은 `06_realtime.sql`이 만든다 — 원래 대시보드 토글로만 켜져 있어서 마이그레이션만으로는 재현되지 않았다.
 
 ## 적용 이력
 
@@ -58,4 +59,12 @@ select proname, prosecdef
 from pg_proc
 where pronamespace = 'public'::regnamespace
   and proname in ('is_group_member','is_board_member','find_group_by_invite_code');
+
+-- 실시간 전제 조건 — relreplident = 'f'(FULL) 여야 하고, 1행이 나와야 한다
+select relname, relreplident
+from pg_class
+where relnamespace = 'public'::regnamespace and relname = 'board_items';
+
+select tablename from pg_publication_tables
+where pubname = 'supabase_realtime' and tablename = 'board_items';
 ```

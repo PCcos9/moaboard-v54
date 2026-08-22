@@ -29,8 +29,10 @@ import {
   insertPhotoItem,
   insertStickerItem,
   insertTextItem,
+  insertBoardItem,
   deleteBoardItem,
   updateBoardItem,
+  updateBoardItemZIndex,
   loadBoardItems,
   type MediaData,
   type TextData,
@@ -55,6 +57,9 @@ const ROTATE_GAP = 30;
 
 // 드래그·리사이즈·회전 중 서버로 보내는 최대 빈도 (80ms ≈ 초당 12.5회, 요청한 10~20회/초 범위)
 const REALTIME_SEND_THROTTLE_MS = 80;
+
+// 복사한 요소를 원본에서 얼마나 밀어서 놓을지(px) — 그대로 겹쳐 놓으면 복사됐는지 안 보임
+const COPY_OFFSET = 12;
 
 // 내가 보낸 UPDATE가 realtime으로 그대로 되돌아왔을 때(echo) 무시할 시간 창(ms)
 const ECHO_SUPPRESS_MS = 1500;
@@ -92,12 +97,31 @@ const TOOL_META: { key: Tool; icon: React.ComponentProps<typeof FontAwesome>['na
 type Box = { x: number; y: number; width: number; height: number; rotation: number };
 
 // 캔버스에 올라가는 아이템(획/사진/스티커/텍스트) 하나 + 그 항목의 board_items 행 id (아직 insert 중이면 null)
-// 배열 순서 = z-order (나중 항목이 위에 그려짐) — 실제 생성된 순서대로 한 배열에 섞여 있어야 함
+// 배열 순서 = z-order (나중 항목이 위에 그려짐). zIndex 오름차순으로 항상 정렬된 상태를 유지한다(sortByZ)
+// — 렌더도 히트테스트(뒤에서부터 훑음)도 이 배열 순서를 그대로 믿고 쓰기 때문
 // 사진·스티커는 위치/이동/리사이즈/회전 로직을 완전히 공유하므로 media(MediaData)로 통일
 type CanvasItem =
-  | { tempId: string; itemId: string | null; type: 'stroke'; stroke: StrokeData }
-  | { tempId: string; itemId: string | null; type: 'photo' | 'sticker'; media: MediaData }
-  | { tempId: string; itemId: string | null; type: 'text'; text: TextData };
+  | { tempId: string; itemId: string | null; zIndex: number; type: 'stroke'; stroke: StrokeData }
+  | { tempId: string; itemId: string | null; zIndex: number; type: 'photo' | 'sticker'; media: MediaData }
+  | { tempId: string; itemId: string | null; zIndex: number; type: 'text'; text: TextData };
+
+// zIndex 오름차순 정렬. JS sort는 stable이라 zIndex가 같으면 기존 배열 순서(=생성 순서)가 그대로 유지된다
+// — 서버에서 온 배열은 z_index, created_at 순으로 이미 정렬돼 있고, 로컬에서 만든 건 항상 뒤에 붙으므로
+//   같은 층 안에서는 어느 경로로 들어와도 생성 순서가 되고 순서가 매번 뒤바뀌어 깜빡이지 않는다
+function sortByZ(items: CanvasItem[]): CanvasItem[] {
+  return [...items].sort((a, b) => a.zIndex - b.zIndex);
+}
+
+// 현재 캔버스의 맨 위/맨 아래 층. 새로 만드는 요소는 topZIndex+1, "맨 뒤로"는 bottomZIndex-1 —
+// 층 계산은 전부 이 둘로만 한다.
+// 빈 캔버스에서도 안전하도록 0을 시드로 둔다 (Math.max(...[])는 -Infinity라 그대로 쓰면 z_index가 깨진다)
+function topZIndex(items: CanvasItem[]): number {
+  return items.reduce((max, it) => Math.max(max, it.zIndex), 0);
+}
+
+function bottomZIndex(items: CanvasItem[]): number {
+  return items.reduce((min, it) => Math.min(min, it.zIndex), 0);
+}
 
 // 텍스트는 width/height를 저장하지 않아서, 글자 수와 폰트 크기로 대략적인 박스를 추정한다
 // (정확한 Skia 폰트 측정 대신 쓰는 단순화 — 한글/전각 문자는 폰트 크기만큼, 영문/숫자는 그보다 좁게 계산)
@@ -120,9 +144,10 @@ function getItemBox(item: CanvasItem): Box | null {
 
 // board_items 행(서버 형태) → 캔버스 아이템(화면 상태 형태) — 최초 로드와 재연결 시 refetch에서 공통으로 씀
 function rowToCanvasItem(row: BoardItemRow): CanvasItem {
-  if (row.type === 'stroke') return { tempId: row.id, itemId: row.id, type: 'stroke', stroke: row.data };
-  if (row.type === 'text') return { tempId: row.id, itemId: row.id, type: 'text', text: row.data };
-  return { tempId: row.id, itemId: row.id, type: row.type, media: row.data };
+  const base = { tempId: row.id, itemId: row.id, zIndex: row.z_index ?? 0 };
+  if (row.type === 'stroke') return { ...base, type: 'stroke', stroke: row.data };
+  if (row.type === 'text') return { ...base, type: 'text', text: row.data };
+  return { ...base, type: row.type, media: row.data };
 }
 
 // 아이템의 x,y만 바꾼 새 아이템을 만든다 (이동 제스처용)
@@ -217,11 +242,19 @@ function ItemHandles({
   onLiveChange,
   onCommit,
   onEdit,
+  onCopy,
+  onBringToFront,
+  onSendToBack,
+  onDelete,
 }: {
   box: Box;
   onLiveChange: (next: Box) => void;
   onCommit: () => void;
   onEdit?: () => void;
+  onCopy: () => void;
+  onBringToFront: () => void;
+  onSendToBack: () => void;
+  onDelete: () => void;
 }) {
   // 리사이즈: 중심을 고정하고, 반대쪽 코너까지의 로컬(회전 반영) 거리 비율로 균등 스케일
   const resizeStartRef = useRef<Box | null>(null);
@@ -293,6 +326,19 @@ function ItemHandles({
           <FontAwesome name="pencil" size={11} color={colors.white} />
         </Pressable>
       )}
+      <Pressable onPress={onCopy} hitSlop={8} style={[styles.handle, styles.rotateHandle, { left: -11, top: box.height - 11 }]}>
+        <FontAwesome name="copy" size={11} color={colors.white} />
+      </Pressable>
+      {/* 아래쪽 가운데 한 쌍: 맨 앞으로 / 맨 뒤로 */}
+      <Pressable onPress={onBringToFront} hitSlop={8} style={[styles.handle, styles.rotateHandle, { left: box.width / 2 - 25, top: box.height - 11 }]}>
+        <FontAwesome name="arrow-up" size={11} color={colors.white} />
+      </Pressable>
+      <Pressable onPress={onSendToBack} hitSlop={8} style={[styles.handle, styles.rotateHandle, { left: box.width / 2 + 3, top: box.height - 11 }]}>
+        <FontAwesome name="arrow-down" size={11} color={colors.white} />
+      </Pressable>
+      <Pressable onPress={onDelete} hitSlop={8} style={[styles.handle, styles.deleteHandle, { left: box.width - 11, top: -11 }]}>
+        <FontAwesome name="times" size={11} color={colors.white} />
+      </Pressable>
     </View>
   );
 }
@@ -459,7 +505,7 @@ export default function BoardEditorScreen() {
       const serverItems = rows.map(rowToCanvasItem);
       setItems((prev) => {
         const localOnly = prev.filter((it) => !it.itemId);
-        return [...serverItems, ...localOnly];
+        return sortByZ([...serverItems, ...localOnly]);
       });
     }
 
@@ -484,7 +530,12 @@ export default function BoardEditorScreen() {
             if (row.author_id === authorIdRef.current) return; // 내가 그린/올린 건 이미 로컬에 렌더돼 있음
             if (row.type !== 'stroke' && row.type !== 'photo' && row.type !== 'sticker' && row.type !== 'text') return;
             // 최초 로드/재연결 refetch와 완전히 같은 변환 함수를 써서 itemId 설정이 세 경로에서 절대 어긋나지 않게 한다
-            setItems((prev) => [...prev, rowToCanvasItem(row as unknown as BoardItemRow)]);
+            // 재연결 refetch로 이미 들어와 있는 행이면(같은 itemId) 중복 추가하지 않는다
+            setItems((prev) =>
+              prev.some((it) => it.itemId === row.id)
+                ? prev
+                : sortByZ([...prev, rowToCanvasItem(row as unknown as BoardItemRow)]),
+            );
           },
         )
         .on(
@@ -499,17 +550,24 @@ export default function BoardEditorScreen() {
           'postgres_changes',
           { event: 'UPDATE', schema: 'public', table: 'board_items', filter: `board_id=eq.${resolvedId}` },
           (payload) => {
-            // 이동/리사이즈/회전/텍스트수정만 UPDATE로 발생함(획은 항상 insert/delete만)
-            const row = payload.new as { id: string; type: string; data: MediaData | TextData };
+            // 이동/리사이즈/회전/텍스트수정 + z-order 변경이 UPDATE로 온다
+            // (z-order는 획에도 걸리므로, 획이 UPDATE로 들어오는 경우는 z_index 변경뿐이다)
+            const row = payload.new as { id: string; type: string; data: MediaData | TextData; z_index: number };
             // author_id는 원작성자(고정값)라 "누가 지금 옮겼는지"와 무관 — 내가 방금 보낸 전송의 echo인지는
             // 시간 기반(markLocalSend)으로 판단한다. 이래야 다른 사람이 내가 만든 요소를 옮겨도 정상 반영된다.
             const lastSent = lastLocalSendRef.current.get(row.id);
             if (lastSent && Date.now() - lastSent < ECHO_SUPPRESS_MS) return;
-            if (row.type === 'photo' || row.type === 'sticker') {
-              setItems((prev) => prev.map((it) => (it.itemId === row.id ? { ...it, media: row.data as MediaData } : it)));
-            } else if (row.type === 'text') {
-              setItems((prev) => prev.map((it) => (it.itemId === row.id ? { ...it, text: row.data as TextData } : it)));
-            }
+            const zIndex = row.z_index ?? 0;
+            setItems((prev) =>
+              sortByZ(
+                prev.map((it) => {
+                  if (it.itemId !== row.id) return it;
+                  if (it.type === 'photo' || it.type === 'sticker') return { ...it, zIndex, media: row.data as MediaData };
+                  if (it.type === 'text') return { ...it, zIndex, text: row.data as TextData };
+                  return { ...it, zIndex }; // 획 — 바뀔 수 있는 건 z_index뿐
+                }),
+              ),
+            );
           },
         )
         .subscribe((status) => {
@@ -620,11 +678,13 @@ export default function BoardEditorScreen() {
           size: brushSize,
         };
         const tempId = `${Date.now()}-${Math.random()}`;
-        setItems((prev) => [...prev, { tempId, itemId: null, type: 'stroke', stroke: newStroke }]);
+        // 새로 만드는 건 맨 위 층에 올린다 — 여기서 정한 값을 그대로 insert에 넘겨 로컬/서버/원격이 같은 층을 본다
+        const zIndex = topZIndex(itemsRef.current) + 1;
+        setItems((prev) => sortByZ([...prev, { tempId, itemId: null, zIndex, type: 'stroke', stroke: newStroke }]));
 
         // 획 하나가 끝나는 즉시 board_items에 저장 → 다른 사람 화면엔 realtime 구독으로 반영됨
         if (id !== 'new' && authorIdRef.current) {
-          insertStrokeItem(resolvedId, authorIdRef.current, newStroke).then((itemId) => {
+          insertStrokeItem(resolvedId, authorIdRef.current, newStroke, zIndex).then((itemId) => {
             if (!itemId) return;
             setItems((prev) =>
               prev.map((it) => (it.tempId === tempId ? { ...it, itemId } : it)),
@@ -645,14 +705,86 @@ export default function BoardEditorScreen() {
     }
   }
 
+  // ── 아이템 삭제 (실행취소 / 텍스트 편집기 삭제 / 선택 후 삭제가 전부 여기로 들어옴) ──
+  // 로컬에서 먼저 지우고(낙관적) DB 삭제가 실패하면 원래 z-order 자리에 되돌린다.
+  // 다른 참여자에게는 realtime DELETE 구독으로 반영됨 (이동과 동일하게 postgres_changes 경유)
+  // TODO: 사진은 Storage 파일이 남는다 — board_items 레코드만 삭제하며 파일 정리는 이번 범위 밖
+  async function removeItem(tempId: string) {
+    const snapshot = itemsRef.current;
+    const index = snapshot.findIndex((it) => it.tempId === tempId);
+    if (index < 0) return; // 이미 지워진 아이템(중복 삭제) — 조용히 무시
+    const target = snapshot[index];
+
+    setItems((prev) => prev.filter((it) => it.tempId !== tempId));
+    setSelectedId((cur) => (cur === tempId ? null : cur));
+
+    if (!target.itemId) return; // 아직 insert 응답을 못 받은 로컬 전용 항목 — 서버엔 지울 행이 없음
+    if (await deleteBoardItem(target.itemId)) return;
+
+    // 삭제 실패 → 복구. 그 사이 refetch로 이미 돌아와 있으면 중복 추가하지 않는다.
+    setItems((prev) =>
+      prev.some((it) => it.tempId === tempId)
+        ? prev
+        : [...prev.slice(0, index), target, ...prev.slice(index)],
+    );
+  }
+
+  // ── 아이템 복사 (선택된 것 하나를 원본에서 살짝 밀어서 새 행으로 만든다) ──
+  // 삭제와 대칭: 로컬에 먼저 넣고(낙관적) DB insert가 실패하면 방금 넣은 것만 빼낸다.
+  // 다른 참여자에게는 realtime INSERT 구독으로 반영됨 (삭제와 동일하게 postgres_changes 경유)
+  // author_id는 원본 작성자가 아니라 지금 로그인한 나 — INSERT RLS 정책(작성자=본인)과 소유권 일관성 때문.
+  // TODO: 사진/스티커는 Storage 파일을 복제하지 않고 원본 파일을 그대로 참조한다 (파일 복제는 이번 범위 밖)
+  async function copyItem(tempId: string) {
+    const source = itemsRef.current.find((it) => it.tempId === tempId);
+    const authorId = authorIdRef.current;
+    if (!source || !authorId) return; // 선택 없음 / 세션 아직 못 읽음 — 조용히 무시
+
+    const box = getItemBox(source);
+    const data = box && getPersistData(source);
+    if (!data) return; // 획은 선택 대상이 아니라 여기까지 오지 않음
+
+    const newTempId = `${Date.now()}-${Math.random()}`;
+    // 복사본은 원본과 같은 층(zIndex)에 둔다 — 맨 앞으로 올려둔 요소를 복사했는데 복사본만 뒤로 가면 안 되므로
+    const copied = { ...withPosition(source, box.x + COPY_OFFSET, box.y + COPY_OFFSET), tempId: newTempId, itemId: null };
+    setItems((prev) => sortByZ([...prev, copied]));
+    setSelectedId(newTempId); // 복사 직후엔 새 것이 선택돼 있어야 연달아 옮기거나 또 복사할 수 있음
+
+    const itemId = await insertBoardItem(resolvedId, authorId, source.type, getPersistData(copied), source.zIndex);
+    if (!itemId) {
+      setItems((prev) => prev.filter((it) => it.tempId !== newTempId));
+      setSelectedId((cur) => (cur === newTempId ? null : cur));
+      return;
+    }
+    setItems((prev) => prev.map((it) => (it.tempId === newTempId ? { ...it, itemId } : it)));
+  }
+
+  // ── z-order 변경 (맨 앞으로 / 맨 뒤로) ──
+  // 복사·삭제와 같은 모양: 로컬 zIndex를 먼저 바꿔 재정렬하고(낙관적) UPDATE가 실패하면 이전 값으로 되돌린다.
+  // 다른 참여자에게는 realtime UPDATE 구독으로 반영됨.
+  // TODO: max/min을 로컬 items 기준으로 계산하므로 두 사람이 동시에 올리면 잠깐 같은 zIndex가 될 수 있다.
+  //       postgres_changes 수신으로 결국 같은 값에 수렴하므로 이번 범위에서는 이걸로 충분 (엄밀한 동시성 제어는 범위 밖)
+  async function changeZOrder(tempId: string, toFront: boolean) {
+    const target = itemsRef.current.find((it) => it.tempId === tempId);
+    if (!target) return; // 선택 없음 — 조용히 무시
+    if (!target.itemId) return; // 아직 insert 응답을 못 받은 로컬 전용 항목 — 서버엔 바꿀 행이 없음
+
+    // 이미 맨 앞/맨 뒤여도 계속 +1/-1 된다 (자기 자신이 max/min이면 그냥 한 칸 더 벌어질 뿐)
+    const nextZ = toFront ? topZIndex(itemsRef.current) + 1 : bottomZIndex(itemsRef.current) - 1;
+    const prevZ = target.zIndex;
+
+    const applyZ = (z: number) => (prev: CanvasItem[]) =>
+      sortByZ(prev.map((it) => (it.tempId === tempId ? { ...it, zIndex: z } : it)));
+
+    setItems(applyZ(nextZ));
+    markLocalSend(target.itemId); // 내가 보낸 UPDATE가 echo로 되돌아오는 것 억제 (이동 확정과 동일)
+    if (await updateBoardItemZIndex(target.itemId, nextZ)) return;
+    setItems(applyZ(prevZ));
+  }
+
   // ── 실행취소 (가장 최근 항목 하나 제거 — 종류 구분 없음) ────
   function handleUndo() {
-    setItems((prev) => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
-      if (last.itemId) deleteBoardItem(last.itemId);
-      return prev.slice(0, -1);
-    });
+    const last = itemsRef.current[itemsRef.current.length - 1];
+    if (last) removeItem(last.tempId);
   }
 
   // ── 사진 추가: 갤러리에서 선택 → 로컬에 바로 배치 → Storage 업로드 → board_items에 저장 ──
@@ -680,7 +812,9 @@ export default function BoardEditorScreen() {
     const tempId = `${Date.now()}-${Math.random()}`;
     // 업로드가 끝나기 전에도 로컬 파일 uri로 바로 캔버스에 그려서(낙관적 렌더) 기존 획 저장 방식과 동일하게 동작
     const localMedia: MediaData = { source: asset.uri, x: 80, y: 160, width, height, rotation: 0 };
-    setItems((prev) => [...prev, { tempId, itemId: null, type: 'photo', media: localMedia }]);
+    // 업로드가 끝난 뒤가 아니라 지금(낙관적 배치 시점)의 맨 위 층으로 고정 — 화면에 보이는 순서와 저장되는 순서가 같아야 함
+    const zIndex = topZIndex(itemsRef.current) + 1;
+    setItems((prev) => sortByZ([...prev, { tempId, itemId: null, zIndex, type: 'photo', media: localMedia }]));
 
     if (id === 'new' || !authorIdRef.current) return; // 'new' 보드는 저장 대상 board_id가 없음(기존 획 정책과 동일)
 
@@ -692,7 +826,7 @@ export default function BoardEditorScreen() {
     const latestMedia = current && current.type === 'photo' ? current.media : localMedia;
     const finalMedia: MediaData = { ...latestMedia, source: remoteUrl };
 
-    const itemId = await insertPhotoItem(resolvedId, authorIdRef.current, finalMedia);
+    const itemId = await insertPhotoItem(resolvedId, authorIdRef.current, finalMedia, zIndex);
     if (!itemId) return;
     setItems((prev) =>
       prev.map((it) =>
@@ -724,13 +858,14 @@ export default function BoardEditorScreen() {
 
     const localMedia: MediaData = { source: stickerKey, x: 100, y: 180, width, height, rotation: 0 };
     const tempId = `${Date.now()}-${Math.random()}`;
-    setItems((prev) => [...prev, { tempId, itemId: null, type: 'sticker', media: localMedia }]);
+    const zIndex = topZIndex(itemsRef.current) + 1;
+    setItems((prev) => sortByZ([...prev, { tempId, itemId: null, zIndex, type: 'sticker', media: localMedia }]));
     setStickerPickerOpen(false);
     setTool('select');
 
     if (id === 'new' || !authorIdRef.current) return;
 
-    const itemId = await insertStickerItem(resolvedId, authorIdRef.current, localMedia);
+    const itemId = await insertStickerItem(resolvedId, authorIdRef.current, localMedia, zIndex);
     if (!itemId) return;
     setItems((prev) => prev.map((it) => (it.tempId === tempId ? { ...it, itemId } : it)));
   }
@@ -766,26 +901,22 @@ export default function BoardEditorScreen() {
       x: 100, y: 200, rotation: 0,
     };
     const tempId = `${Date.now()}-${Math.random()}`;
-    setItems((prev) => [...prev, { tempId, itemId: null, type: 'text', text: newText }]);
+    const zIndex = topZIndex(itemsRef.current) + 1;
+    setItems((prev) => sortByZ([...prev, { tempId, itemId: null, zIndex, type: 'text', text: newText }]));
     setTextEditorOpen(false);
     setTool('select');
 
     if (id === 'new' || !authorIdRef.current) return;
 
-    const itemId = await insertTextItem(resolvedId, authorIdRef.current, newText);
+    const itemId = await insertTextItem(resolvedId, authorIdRef.current, newText, zIndex);
     if (!itemId) return;
     setItems((prev) => prev.map((it) => (it.tempId === tempId ? { ...it, itemId } : it)));
   }
 
   function handleDeleteEditingText() {
     if (!textEditTempId) return;
-    setItems((prev) => {
-      const target = prev.find((it) => it.tempId === textEditTempId);
-      if (target?.itemId) deleteBoardItem(target.itemId);
-      return prev.filter((it) => it.tempId !== textEditTempId);
-    });
+    removeItem(textEditTempId);
     setTextEditorOpen(false);
-    setSelectedId(null);
   }
 
   // ── 제스처 중 서버 전송 throttle (로컬 렌더는 매 프레임, DB 전송은 최대 REALTIME_SEND_THROTTLE_MS 간격) ──
@@ -921,7 +1052,7 @@ export default function BoardEditorScreen() {
               {/* 모눈 격자 배경 */}
               <Path path={gridPath} color="#E4E9E4" style="stroke" strokeWidth={0.6} />
 
-              {/* 저장된 획+사진+스티커+텍스트를 생성 순서(z-order) 그대로 렌더 */}
+              {/* 저장된 획+사진+스티커+텍스트를 z-order(zIndex 오름차순, 같으면 생성 순서)대로 렌더 */}
               {renderedItems.map((it) => {
                 if (it.type === 'stroke') {
                   return (
@@ -963,6 +1094,10 @@ export default function BoardEditorScreen() {
               onLiveChange={(next) => handleItemLiveChange(selectedId, next)}
               onCommit={() => handleItemCommit(selectedId)}
               onEdit={selectedItem?.type === 'text' ? () => openTextEditorEdit(selectedItem) : undefined}
+              onCopy={() => copyItem(selectedId)}
+              onBringToFront={() => changeZOrder(selectedId, true)}
+              onSendToBack={() => changeZOrder(selectedId, false)}
+              onDelete={() => removeItem(selectedId)}
             />
           )}
 
@@ -1230,6 +1365,10 @@ const styles = StyleSheet.create({
   },
   rotateHandle: {
     backgroundColor: colors.primaryDark, alignItems: 'center', justifyContent: 'center',
+  },
+  deleteHandle: {
+    backgroundColor: colors.danger, borderColor: colors.danger,
+    alignItems: 'center', justifyContent: 'center',
   },
 
   /* 하단에서 올라오는 시트 (도구 / 스티커 / 텍스트 공용) */
