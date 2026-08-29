@@ -64,6 +64,36 @@ const COPY_OFFSET = 12;
 // 내가 보낸 UPDATE가 realtime으로 그대로 되돌아왔을 때(echo) 무시할 시간 창(ms)
 const ECHO_SUPPRESS_MS = 1500;
 
+// 길게 누르기로 액션 메뉴를 띄우는 시간(ms)과, 그 전에 손가락이 이만큼(px) 이상 움직이면
+// gesture-handler가 long-press를 실패시켜 메뉴 대신 이동(pan)으로만 처리된다
+const LONG_PRESS_MS = 450;
+const LONG_PRESS_MAX_DIST = 12;
+
+// 액션 메뉴 박스 크기 — 화면 밖으로 나갈 때 위치를 보정하려면 크기를 미리 알아야 해서
+// 폭과 행 높이를 고정하고, 높이는 항목 수로 계산한다(항목을 늘리면 보정도 자동으로 맞음)
+const MENU_WIDTH = 132;
+const MENU_ROW_HEIGHT = 42;
+const MENU_PADDING_V = 6;
+const MENU_GAP = 10;    // 요소 아래 가장자리와 메뉴 사이 간격
+const MENU_MARGIN = 8;  // 캔버스 가장자리와 메뉴 사이 최소 여백
+
+type MenuAction = 'copy' | 'delete' | 'front' | 'back';
+
+// 길게 누르기 메뉴 항목(위→아래)
+const MENU_ACTIONS: { key: MenuAction; label: string; danger?: boolean }[] = [
+  { key: 'copy', label: '복사' },
+  { key: 'delete', label: '삭제', danger: true },
+  { key: 'front', label: '맨 앞으로' },
+  { key: 'back', label: '맨 뒤로' },
+];
+
+const MENU_HEIGHT = MENU_ACTIONS.length * MENU_ROW_HEIGHT + MENU_PADDING_V * 2;
+
+// max < min인 경우(메뉴보다 캔버스가 작을 때)에도 min 쪽에 붙도록 min을 마지막에 적용한다
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(Math.min(v, max), min);
+}
+
 // ── 모눈 격자 경로 ────────────────────────────────────────────
 function buildGridPath(): SkPath {
   const p = Skia.Path.Make();
@@ -237,24 +267,18 @@ function hitTestItem(items: CanvasItem[], x: number, y: number): CanvasItem | nu
 }
 
 // ── 선택된 아이템의 테두리 + 리사이즈/회전(+텍스트면 수정) 핸들 (Skia 캔버스 위에 얹는 RN 오버레이) ──
+// 복사/삭제/z-order는 여기가 아니라 길게 누르기 메뉴(ItemActionMenu)에 있다 —
+// 여기 남은 건 전부 "직접 조작" 핸들이고, 수정(연필)만 텍스트 편집기로 들어가는 진입로로 함께 둔다
 function ItemHandles({
   box,
   onLiveChange,
   onCommit,
   onEdit,
-  onCopy,
-  onBringToFront,
-  onSendToBack,
-  onDelete,
 }: {
   box: Box;
   onLiveChange: (next: Box) => void;
   onCommit: () => void;
   onEdit?: () => void;
-  onCopy: () => void;
-  onBringToFront: () => void;
-  onSendToBack: () => void;
-  onDelete: () => void;
 }) {
   // 리사이즈: 중심을 고정하고, 반대쪽 코너까지의 로컬(회전 반영) 거리 비율로 균등 스케일
   const resizeStartRef = useRef<Box | null>(null);
@@ -326,19 +350,30 @@ function ItemHandles({
           <FontAwesome name="pencil" size={11} color={colors.white} />
         </Pressable>
       )}
-      <Pressable onPress={onCopy} hitSlop={8} style={[styles.handle, styles.rotateHandle, { left: -11, top: box.height - 11 }]}>
-        <FontAwesome name="copy" size={11} color={colors.white} />
-      </Pressable>
-      {/* 아래쪽 가운데 한 쌍: 맨 앞으로 / 맨 뒤로 */}
-      <Pressable onPress={onBringToFront} hitSlop={8} style={[styles.handle, styles.rotateHandle, { left: box.width / 2 - 25, top: box.height - 11 }]}>
-        <FontAwesome name="arrow-up" size={11} color={colors.white} />
-      </Pressable>
-      <Pressable onPress={onSendToBack} hitSlop={8} style={[styles.handle, styles.rotateHandle, { left: box.width / 2 + 3, top: box.height - 11 }]}>
-        <FontAwesome name="arrow-down" size={11} color={colors.white} />
-      </Pressable>
-      <Pressable onPress={onDelete} hitSlop={8} style={[styles.handle, styles.deleteHandle, { left: box.width - 11, top: -11 }]}>
-        <FontAwesome name="times" size={11} color={colors.white} />
-      </Pressable>
+    </View>
+  );
+}
+
+// ── 길게 누르기로 뜨는 액션 메뉴 (복사/삭제/맨 앞으로/맨 뒤로) ──
+// 위치는 호출부에서 캔버스 안쪽으로 보정(clamp)한 값을 그대로 받는다
+function ItemActionMenu({
+  left, top, onAction,
+}: {
+  left: number;
+  top: number;
+  onAction: (action: MenuAction) => void;
+}) {
+  return (
+    <View style={[styles.actionMenu, { left, top }]}>
+      {MENU_ACTIONS.map((a) => (
+        <Pressable
+          key={a.key}
+          onPress={() => onAction(a.key)}
+          style={({ pressed }) => [styles.actionMenuRow, pressed && styles.actionMenuRowPressed]}
+        >
+          <Text style={[styles.actionMenuText, a.danger && styles.actionMenuTextDanger]}>{a.label}</Text>
+        </Pressable>
+      ))}
     </View>
   );
 }
@@ -384,6 +419,13 @@ export default function BoardEditorScreen() {
   // 선택된 아이템(select 도구일 때만 의미 있음) + 이동 중인 항목의 시작 스냅샷
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const dragRef = useRef<{ tempId: string; itemId: string | null; origItem: CanvasItem } | null>(null);
+
+  // 길게 누르기로 연 액션 메뉴 — x,y는 요소 기준 캔버스 좌표이고, 실제 표시 위치는 렌더 시 캔버스 안으로 보정한다
+  const [menu, setMenu] = useState<{ tempId: string; x: number; y: number } | null>(null);
+
+  // 메뉴를 캔버스 안으로 보정하려면 실측 크기가 필요하다 (오버레이들의 좌표계 = styles.main 기준이라 여기서 잰다)
+  const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
+
 
   // 현재 로그인한 유저 id (board_items.author_id로 씀, realtime INSERT에서 내가 만든 것 걸러내는 데도 씀)
   const authorIdRef = useRef<string | null>(null);
@@ -696,6 +738,41 @@ export default function BoardEditorScreen() {
       setActivePath(null);
     });
 
+  // ── LongPress 제스처 (요소 위에서 길게 누르면 액션 메뉴) ──
+  // maxDistance 덕분에 손가락이 조금이라도 움직이면 long-press가 실패하고 pan(이동)만 남는다 —
+  // 거리 추적을 따로 하지 않아도 "움직였으면 메뉴 대신 이동"이 성립한다
+  const longPress = Gesture.LongPress()
+    .minDuration(LONG_PRESS_MS)
+    .maxDistance(LONG_PRESS_MAX_DIST)
+    .runOnJS(true)
+    .onStart((e) => {
+      if (tool !== 'select') return;
+      const hit = hitTestItem(itemsRef.current, e.x, e.y);
+      if (!hit) return;
+      const box = getItemBox(hit);
+      if (!box) return; // 획은 선택 대상이 아님
+      setSelectedId(hit.tempId);
+      setMenu({ tempId: hit.tempId, x: box.x, y: box.y + box.height + MENU_GAP });
+    });
+
+  // pan과 동시 인식 — Exclusive로 묶으면 long-press가 판정될 때까지 드래그(와 붓 그리기)가 막힌다
+  const canvasGesture = Gesture.Simultaneous(pan, longPress);
+
+  // 도구가 바뀌거나 선택이 풀리면(빈 곳 탭 / 삭제) 메뉴도 같이 닫는다
+  useEffect(() => {
+    if (tool !== 'select' || !selectedId) setMenu(null);
+  }, [tool, selectedId]);
+
+  // 메뉴 항목 실행 — 동작 로직은 기존 함수를 그대로 쓰고 여기선 메뉴를 닫는 것만 담당한다
+  function handleMenuAction(action: MenuAction) {
+    const tempId = menu?.tempId;
+    setMenu(null);
+    if (!tempId) return;
+    if (action === 'copy') copyItem(tempId);
+    else if (action === 'delete') removeItem(tempId);
+    else changeZOrder(tempId, action === 'front');
+  }
+
   // 뒤로갈 화면이 없으면(예: 딥링크로 바로 진입) router.back()이 앱 밖으로 나가버리므로 방어
   function handleBack() {
     if (router.canGoBack()) {
@@ -1006,6 +1083,16 @@ export default function BoardEditorScreen() {
   const selectedItem = selectedId ? items.find((it) => it.tempId === selectedId) : undefined;
   const selectedBox = selectedItem ? getItemBox(selectedItem) : null;
 
+  // 메뉴 표시 위치 — 요소 기준 좌표를 캔버스 안쪽으로 밀어 넣는다(가장자리를 벗어나지 않게).
+  // 메뉴가 떠 있는 사이 다른 참여자가 그 요소를 지웠으면(realtime DELETE) 메뉴도 띄우지 않는다
+  const menuPos =
+    menu && canvasSize.width > 0 && items.some((it) => it.tempId === menu.tempId)
+      ? {
+          left: clamp(menu.x, MENU_MARGIN, canvasSize.width - MENU_WIDTH - MENU_MARGIN),
+          top: clamp(menu.y, MENU_MARGIN, canvasSize.height - MENU_HEIGHT - MENU_MARGIN),
+        }
+      : null;
+
   // ── 저장 버튼 — 획/사진/스티커/텍스트는 이미 만들 때마다 저장되므로 여기선 확인 피드백만 보여줌
   // board_date는 캘린더 기능에서 "이 보드가 며칠자인지"를 나타내는 고정값이라, 저장할 때마다 오늘 날짜로
   // 덮어쓰면 안 됨(과거 날짜로 만든 보드를 편집하면 캘린더 표시가 오늘로 밀려버림) → 여기서 갱신하지 않음
@@ -1044,10 +1131,13 @@ export default function BoardEditorScreen() {
         </View>
 
         {/* ══ 메인 (캔버스 + 플로팅 툴 레일 + 도구 시트) ═══════ */}
-        <View style={styles.main}>
+        <View
+          style={styles.main}
+          onLayout={(e) => setCanvasSize({ width: e.nativeEvent.layout.width, height: e.nativeEvent.layout.height })}
+        >
 
           {/* 드로잉 캔버스 (전체 폭) */}
-          <GestureDetector gesture={pan}>
+          <GestureDetector gesture={canvasGesture}>
             <Canvas style={styles.canvas}>
               {/* 모눈 격자 배경 */}
               <Path path={gridPath} color="#E4E9E4" style="stroke" strokeWidth={0.6} />
@@ -1094,10 +1184,6 @@ export default function BoardEditorScreen() {
               onLiveChange={(next) => handleItemLiveChange(selectedId, next)}
               onCommit={() => handleItemCommit(selectedId)}
               onEdit={selectedItem?.type === 'text' ? () => openTextEditorEdit(selectedItem) : undefined}
-              onCopy={() => copyItem(selectedId)}
-              onBringToFront={() => changeZOrder(selectedId, true)}
-              onSendToBack={() => changeZOrder(selectedId, false)}
-              onDelete={() => removeItem(selectedId)}
             />
           )}
 
@@ -1290,6 +1376,14 @@ export default function BoardEditorScreen() {
               </View>
             </View>
           )}
+
+          {/* 길게 누르기 액션 메뉴 — 바깥을 탭하면 닫히도록 전체를 덮는 백드롭과 함께 맨 위에 얹는다 */}
+          {menuPos && (
+            <>
+              <Pressable style={StyleSheet.absoluteFill} onPress={() => setMenu(null)} />
+              <ItemActionMenu left={menuPos.left} top={menuPos.top} onAction={handleMenuAction} />
+            </>
+          )}
         </View>
 
         {/* ══ 하단 바 ══════════════════════════════════════════ */}
@@ -1366,10 +1460,24 @@ const styles = StyleSheet.create({
   rotateHandle: {
     backgroundColor: colors.primaryDark, alignItems: 'center', justifyContent: 'center',
   },
-  deleteHandle: {
-    backgroundColor: colors.danger, borderColor: colors.danger,
-    alignItems: 'center', justifyContent: 'center',
+  /* 길게 누르기 액션 메뉴 — 높이 보정(clamp) 계산과 맞아야 하므로 행 높이/세로 패딩은 상수를 그대로 쓴다 */
+  actionMenu: {
+    position: 'absolute',
+    width: MENU_WIDTH,
+    paddingVertical: MENU_PADDING_V,
+    backgroundColor: colors.white,
+    borderRadius: radius.md,
+    shadowColor: '#000', shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.16, shadowRadius: 10, elevation: 8,
   },
+  actionMenuRow: {
+    height: MENU_ROW_HEIGHT,
+    justifyContent: 'center',
+    paddingHorizontal: spacing.md,
+  },
+  actionMenuRowPressed: { backgroundColor: colors.bgSoft },
+  actionMenuText: { fontSize: 15, color: colors.textDark },
+  actionMenuTextDanger: { color: colors.danger },
 
   /* 하단에서 올라오는 시트 (도구 / 스티커 / 텍스트 공용) */
   sheet: {
