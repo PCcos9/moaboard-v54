@@ -113,15 +113,71 @@ function strokeToSkPath(stroke: StrokeData): SkPath {
   return p;
 }
 
-type Tool = 'select' | 'brush' | 'text' | 'sticker';
+type Tool = 'select' | 'brush' | 'eraser' | 'text' | 'sticker';
 
 // 하단 시트에서 보여줄 도구 카드(아이콘 + 라벨)
 const TOOL_META: { key: Tool; icon: React.ComponentProps<typeof FontAwesome>['name']; label: string }[] = [
   { key: 'select', icon: 'mouse-pointer', label: '선택' },
   { key: 'brush', icon: 'pencil', label: '펜' },
+  { key: 'eraser', icon: 'eraser', label: '지우개' },
   { key: 'text', icon: 'font', label: '텍스트' },
   { key: 'sticker', icon: 'smile-o', label: '스티커' },
 ];
+
+// 획 단위 지우개: 터치 지점에서 이 반경(px) 안에 걸친 획을 통째로 지운다.
+// 실제 임계값은 여기에 브러시 굵기의 절반을 더한 값 — 굵게 그린 획일수록 더 쉽게 걸려야 자연스럽다
+const ERASER_RADIUS = 18;
+
+// 획 하나를 감싸는 사각형. 드래그 중 매 프레임 도는 선분 검사 전에 싼 비교로 먼저 걸러내려고 캐시해 둔다
+type StrokeBounds = { minX: number; minY: number; maxX: number; maxY: number };
+
+function strokeBounds(stroke: StrokeData): StrokeBounds {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const p of stroke.points) {
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return { minX, minY, maxX, maxY };
+}
+
+// 점 p와 선분 a—b 사이 거리의 '제곱'. sqrt를 피하려고 제곱으로 돌려주고, 호출부도 임계값을 제곱해서 비교한다
+// a와 b가 같은 점이면(점 하나짜리 획) len2가 0이라 t=0 → 그 점까지의 거리로 자연스럽게 떨어진다
+function distToSegmentSq(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const vx = bx - ax;
+  const vy = by - ay;
+  const len2 = vx * vx + vy * vy;
+  let t = 0;
+  if (len2 > 0) {
+    t = ((px - ax) * vx + (py - ay) * vy) / len2;
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+  }
+  const dx = px - (ax + t * vx);
+  const dy = py - (ay + t * vy);
+  return dx * dx + dy * dy;
+}
+
+// 터치 지점이 획에 닿았는지 — 획의 모든 선분 중 하나라도 임계 거리 안이면 hit
+function isStrokeHit(stroke: StrokeData, bounds: StrokeBounds, x: number, y: number): boolean {
+  const threshold = ERASER_RADIUS + stroke.size / 2;
+  // 먼저 사각형으로 빠르게 거르기 — 대부분의 획은 여기서 비교 4번에 끝난다
+  if (
+    x < bounds.minX - threshold || x > bounds.maxX + threshold ||
+    y < bounds.minY - threshold || y > bounds.maxY + threshold
+  ) return false;
+
+  const pts = stroke.points;
+  if (pts.length === 0) return false;
+  const thresholdSq = threshold * threshold;
+  // 점 하나짜리 획도 검사되도록 i=0에서 자기 자신과의 선분(길이 0)부터 시작한다
+  for (let i = 0; i < pts.length; i++) {
+    const a = i === 0 ? pts[0] : pts[i - 1];
+    const b = pts[i];
+    if (distToSegmentSq(x, y, a.x, a.y, b.x, b.y) <= thresholdSq) return true;
+  }
+  return false;
+}
 
 // 캔버스 위 아이템의 위치/크기/회전 — 사진·스티커는 실제 값, 텍스트는 글자 수/폰트 크기로 추정한 값
 type Box = { x: number; y: number; width: number; height: number; rotation: number };
@@ -426,6 +482,13 @@ export default function BoardEditorScreen() {
   // 메뉴를 캔버스 안으로 보정하려면 실측 크기가 필요하다 (오버레이들의 좌표계 = styles.main 기준이라 여기서 잰다)
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
 
+  // 지우개로 지운 획들. items에서 바로 빼지 않는 이유: removeItem이 itemsRef에서 대상을 찾아 지우므로
+  // 미리 빼면 no-op이 된다. 대신 렌더와 히트테스트에서만 제외해 화면에서는 즉시 사라지게 하고,
+  // 실제 삭제(=서버 요청)는 손을 뗄 때 모아서 처리한다 — 드래그 중 delete 요청이 폭주하지 않게.
+  // hidden: 화면에서 감춘 전부(삭제 요청이 도는 중인 것 포함) / pending: 이번 드래그에서 아직 flush 안 한 것
+  const [erasing, setErasing] = useState<Set<string>>(new Set());
+  const erasedHiddenRef = useRef<Set<string>>(new Set());
+  const erasePendingRef = useRef<string[]>([]);
 
   // 현재 로그인한 유저 id (board_items.author_id로 씀, realtime INSERT에서 내가 만든 것 걸러내는 데도 씀)
   const authorIdRef = useRef<string | null>(null);
@@ -503,9 +566,19 @@ export default function BoardEditorScreen() {
   // ── 저장 상태 ─────────────────────────────────────────────
   const [saveLabel, setSaveLabel] = useState<'저장' | '저장됨 ✓'>('저장');
 
+  // 획별 bounding box 캐시 — 지우개 드래그 중 프레임마다 다시 계산하지 않으려고 items가 바뀔 때만 만든다
+  const strokeBoundsMap = useMemo(() => {
+    const map = new Map<string, StrokeBounds>();
+    for (const it of items) {
+      if (it.type === 'stroke') map.set(it.tempId, strokeBounds(it.stroke));
+    }
+    return map;
+  }, [items]);
+
   // ── 렌더링용 (stroke만 SkPath로 미리 변환, 나머지는 그대로 전달) ──
+  // 지우개로 방금 지운 획은 아직 items에 남아있지만 화면에서는 빼서 즉시 지워진 것처럼 보이게 한다
   const renderedItems = useMemo(
-    () => items.map((it) => {
+    () => items.filter((it) => !erasing.has(it.tempId)).map((it) => {
       if (it.type === 'stroke') {
         return { key: it.tempId, type: 'stroke' as const, skPath: strokeToSkPath(it.stroke), color: it.stroke.color, size: it.stroke.size };
       }
@@ -514,7 +587,7 @@ export default function BoardEditorScreen() {
       }
       return { key: it.tempId, type: it.type, media: it.media };
     }),
-    [items],
+    [items, erasing],
   );
 
   const gridPath = useMemo(() => buildGridPath(), []);
@@ -644,10 +717,60 @@ export default function BoardEditorScreen() {
     };
   }, [resolvedId]);
 
+  // ── 획 단위 지우개 ──────────────────────────────────────────
+  // 터치 지점에 걸린 브러시 획을 찾아 "지워질 예정" 목록에 넣는다 (사진·스티커·텍스트는 대상 아님).
+  // 여기서는 화면에서만 감추고, 실제 삭제는 손을 뗄 때 eraseFlush가 한다.
+  function eraseAt(x: number, y: number) {
+    const hidden = erasedHiddenRef.current;
+    const found: string[] = [];
+    for (const it of itemsRef.current) {
+      if (it.type !== 'stroke') continue;
+      if (hidden.has(it.tempId)) continue; // 이미 지운 획 — 다시 검사하지도, 중복 삭제하지도 않는다
+      const bounds = strokeBoundsMap.get(it.tempId);
+      if (!bounds) continue;
+      if (isStrokeHit(it.stroke, bounds, x, y)) {
+        hidden.add(it.tempId);
+        erasePendingRef.current.push(it.tempId);
+        found.push(it.tempId);
+      }
+    }
+    if (found.length > 0) {
+      setErasing((prev) => {
+        const next = new Set(prev);
+        for (const id of found) next.add(id);
+        return next;
+      });
+    }
+  }
+
+  // 손을 뗄 때 모아둔 획을 실제로 삭제한다. removeItem을 순차로 await 해서 요청 간격이 자연히 벌어지고
+  // (=한 번에 하나), 삭제/롤백/realtime 전파는 기존 로직을 그대로 쓴다.
+  // removeItem의 로컬 제거는 filter라 순서를 바꾸지 않으므로 zIndex 정렬 불변식도 그대로 유지된다.
+  // 감춤 해제는 각 획이 실제로 처리된 뒤에 하나씩 — 한꺼번에 풀면 아직 안 지워진 획들이 잠깐 되살아나 깜빡인다.
+  // (삭제가 실패해 removeItem이 롤백한 경우엔 이 시점에 다시 보이는 게 맞다)
+  async function eraseFlush() {
+    const ids = erasePendingRef.current;
+    if (ids.length === 0) return;
+    erasePendingRef.current = [];
+    for (const tempId of ids) {
+      await removeItem(tempId);
+      erasedHiddenRef.current.delete(tempId);
+      setErasing((prev) => {
+        const next = new Set(prev);
+        next.delete(tempId);
+        return next;
+      });
+    }
+  }
+
   // ── Pan 제스처 (기존 드로잉 로직 유지 + select 도구일 때 아이템 이동 추가) ──
   const pan = Gesture.Pan()
     .runOnJS(true)
     .onBegin((e) => {
+      if (tool === 'eraser') {
+        eraseAt(e.x, e.y); // 탭만 해도 그 자리의 획이 지워지도록 시작 지점부터 검사
+        return;
+      }
       if (tool === 'select') {
         const hit = hitTestItem(itemsRef.current, e.x, e.y);
         if (hit) {
@@ -668,6 +791,10 @@ export default function BoardEditorScreen() {
       activePointsRef.current = [{ x: e.x, y: e.y }];
     })
     .onUpdate((e) => {
+      if (tool === 'eraser') {
+        eraseAt(e.x, e.y); // 손가락이 지나간 자리의 획을 연속으로 지운다
+        return;
+      }
       if (tool === 'select') {
         const d = dragRef.current;
         if (!d) return;
@@ -688,6 +815,7 @@ export default function BoardEditorScreen() {
       });
     })
     .onEnd((e) => {
+      if (tool === 'eraser') return; // 삭제 확정은 onFinalize에서 — 탭(=pan 미활성)일 때도 반드시 돌아야 하므로
       if (tool === 'select') {
         const d = dragRef.current;
         dragRef.current = null;
@@ -736,6 +864,10 @@ export default function BoardEditorScreen() {
       }
       activePointsRef.current = [];
       setActivePath(null);
+    })
+    // onEnd는 pan이 활성화된 경우에만 불린다 — 제자리 탭으로 지웠을 때도 삭제가 확정되도록 여기서 flush한다
+    .onFinalize(() => {
+      if (tool === 'eraser') eraseFlush();
     });
 
   // ── LongPress 제스처 (요소 위에서 길게 누르면 액션 메뉴) ──
@@ -1191,6 +1323,7 @@ export default function BoardEditorScreen() {
           <View style={styles.floatRail} pointerEvents="box-none">
             <ToolBtn icon="mouse-pointer" active={tool === 'select'} onPress={() => setTool('select')} />
             <ToolBtn icon="pencil"        active={tool === 'brush'}  onPress={() => setTool('brush')} />
+            <ToolBtn icon="eraser"        active={tool === 'eraser'} onPress={() => setTool('eraser')} />
             <ToolBtn icon="font"          active={tool === 'text'}   onPress={openTextEditorCreate} />
             <ToolBtn icon="smile-o"       active={tool === 'sticker'} onPress={openStickerPicker} />
 
