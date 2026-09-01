@@ -14,7 +14,7 @@ import {
 } from 'react-native';
 import { router, useLocalSearchParams } from 'expo-router';
 import {
-  Canvas, Path, Skia,
+  Canvas, Path, Rect, Skia,
   Image as SkiaImage, Text as SkiaText,
   Group, useImage, useFont,
 } from '@shopify/react-native-skia';
@@ -23,6 +23,7 @@ import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-g
 import * as ImagePicker from 'expo-image-picker';
 import FontAwesome from '@expo/vector-icons/FontAwesome';
 import { colors, radius, spacing } from '@/constants/theme';
+import { DEFAULT_CANVAS_PRESET } from '@/constants/canvasPresets';
 import { supabase } from '@/lib/supabase';
 import {
   insertStrokeItem,
@@ -49,27 +50,56 @@ const PALETTE = [
   '#FFD600', colors.primary, '#4B7BFF', '#B45FE8',
 ];
 
-// ── 브러시 굵기 프리셋 ────────────────────────────────────────
-const SIZES = [3, 6, 11];
+// ── 단위 구분 ─────────────────────────────────────────────────
+// 이 파일에는 두 종류의 길이가 섞여 있다. 헷갈리면 좌표가 어긋나므로 상수마다 어느 쪽인지 밝혀둔다.
+//
+//  · 논리 단위(logical) — 보드에 저장되는 값. 기기와 무관하게 모든 참여자가 같은 값을 본다.
+//    0~board.width, 0~board.height 범위. 아래 값들은 폭 1080 캔버스를 기준으로 잡았다.
+//  · 화면 픽셀(screen)  — 손가락·핸들·메뉴처럼 기기에서 물리적으로 같은 크기여야 하는 것.
+//    배율이 바뀌어도 그대로 두고, 논리 값과 섞을 때만 view.scale로 환산한다.
 
-// 선택된 아이템의 회전 핸들이 위쪽 가장자리에서 얼마나 떨어져 뜨는지(px)
+// ── 브러시 굵기 프리셋 (논리) ─────────────────────────────────
+const SIZES = [8, 17, 30];
+const SIZE_LABELS = ['얇게', '보통', '굵게'];
+
+// 새 텍스트의 기본/최소/최대 크기와 조절 폭 (논리)
+const TEXT_SIZE_DEFAULT = 78;
+const TEXT_SIZE_MIN = 34;
+const TEXT_SIZE_MAX = 200;
+const TEXT_SIZE_STEP = 12;
+
+// 리사이즈로 줄이거나 키울 수 있는 텍스트 크기 한계 (논리) — 위 슬라이더 범위보다 넉넉하게 둔다
+const TEXT_SCALE_MIN = 28;
+const TEXT_SCALE_MAX = 390;
+
+// 새로 추가하는 사진/스티커의 최대 변 길이 (논리)
+const PHOTO_MAX_SIZE = 610;
+const STICKER_MAX_SIZE = 360;
+
+// 모눈 한 칸 (논리)
+const GRID_STEP = 66;
+
+// 모눈 선 굵기 (논리) — fit 배율이 걸리면 화면에서 대략 0.6px가 된다
+const GRID_LINE_WIDTH = 1.65;
+
+// 선택된 아이템의 회전 핸들이 위쪽 가장자리에서 얼마나 떨어져 뜨는지 (화면)
 const ROTATE_GAP = 30;
 
 // 드래그·리사이즈·회전 중 서버로 보내는 최대 빈도 (80ms ≈ 초당 12.5회, 요청한 10~20회/초 범위)
 const REALTIME_SEND_THROTTLE_MS = 80;
 
-// 복사한 요소를 원본에서 얼마나 밀어서 놓을지(px) — 그대로 겹쳐 놓으면 복사됐는지 안 보임
-const COPY_OFFSET = 12;
+// 복사한 요소를 원본에서 얼마나 밀어서 놓을지 (논리) — 그대로 겹쳐 놓으면 복사됐는지 안 보임
+const COPY_OFFSET = 32;
 
 // 내가 보낸 UPDATE가 realtime으로 그대로 되돌아왔을 때(echo) 무시할 시간 창(ms)
 const ECHO_SUPPRESS_MS = 1500;
 
-// 길게 누르기로 액션 메뉴를 띄우는 시간(ms)과, 그 전에 손가락이 이만큼(px) 이상 움직이면
+// 길게 누르기로 액션 메뉴를 띄우는 시간(ms)과, 그 전에 손가락이 이만큼(화면 px) 이상 움직이면
 // gesture-handler가 long-press를 실패시켜 메뉴 대신 이동(pan)으로만 처리된다
 const LONG_PRESS_MS = 450;
 const LONG_PRESS_MAX_DIST = 12;
 
-// 액션 메뉴 박스 크기 — 화면 밖으로 나갈 때 위치를 보정하려면 크기를 미리 알아야 해서
+// 액션 메뉴 박스 크기 (화면) — 뷰포트 밖으로 나갈 때 위치를 보정하려면 크기를 미리 알아야 해서
 // 폭과 행 높이를 고정하고, 높이는 항목 수로 계산한다(항목을 늘리면 보정도 자동으로 맞음)
 const MENU_WIDTH = 132;
 const MENU_ROW_HEIGHT = 42;
@@ -94,12 +124,32 @@ function clamp(v: number, min: number, max: number): number {
   return Math.max(Math.min(v, max), min);
 }
 
-// ── 모눈 격자 경로 ────────────────────────────────────────────
-function buildGridPath(): SkPath {
+// 보드의 고정 논리 캔버스 크기 (boards.canvas_width/canvas_height)
+type BoardSize = { width: number; height: number };
+
+// 논리 캔버스를 화면에 얹는 변환. 화면좌표 = t + logical * scale, 역변환은 (화면 - t) / scale.
+// STEP 2(줌/팬)에서 scale/tx/ty가 제스처로 움직이게 되며, 좌표 변환 코드는 그대로 쓴다
+type ViewTransform = { scale: number; tx: number; ty: number };
+
+// 캔버스를 뷰포트에 맞추는 배율과 가운데 정렬 오프셋.
+// 기본은 폭 맞춤(fit-to-width)이지만, 세로가 넘치면 높이 기준으로 낮춰 잡는다 —
+// 아직 팬이 없어서(STEP 2) 화면 밖으로 나간 부분에 손이 닿지 않기 때문.
+// 일반적인 폰 비율에서 다이어리·정사각은 폭 맞춤이 그대로 선택되고, 스토리(9:16)만 높이에 걸린다.
+function fitTransform(viewport: { width: number; height: number }, board: BoardSize): ViewTransform {
+  if (viewport.width === 0 || viewport.height === 0) return { scale: 1, tx: 0, ty: 0 };
+  const scale = Math.min(viewport.width / board.width, viewport.height / board.height);
+  return {
+    scale,
+    tx: (viewport.width - board.width * scale) / 2,
+    ty: (viewport.height - board.height * scale) / 2,
+  };
+}
+
+// ── 모눈 격자 경로 (논리 좌표, 캔버스 안쪽만) ─────────────────
+function buildGridPath(board: BoardSize): SkPath {
   const p = Skia.Path.Make();
-  const STEP = 24;
-  for (let x = 0; x <= 2000; x += STEP) { p.moveTo(x, 0); p.lineTo(x, 4000); }
-  for (let y = 0; y <= 4000; y += STEP) { p.moveTo(0, y); p.lineTo(2000, y); }
+  for (let x = 0; x <= board.width; x += GRID_STEP) { p.moveTo(x, 0); p.lineTo(x, board.height); }
+  for (let y = 0; y <= board.height; y += GRID_STEP) { p.moveTo(0, y); p.lineTo(board.width, y); }
   return p;
 }
 
@@ -124,9 +174,10 @@ const TOOL_META: { key: Tool; icon: React.ComponentProps<typeof FontAwesome>['na
   { key: 'sticker', icon: 'smile-o', label: '스티커' },
 ];
 
-// 획 단위 지우개: 터치 지점에서 이 반경(px) 안에 걸친 획을 통째로 지운다.
-// 실제 임계값은 여기에 브러시 굵기의 절반을 더한 값 — 굵게 그린 획일수록 더 쉽게 걸려야 자연스럽다
-const ERASER_RADIUS = 18;
+// 획 단위 지우개: 터치 지점에서 이 반경 안에 걸친 획을 통째로 지운다.
+// 손가락 굵기라서 화면 px 기준 — 호출부에서 view.scale로 나눠 논리 반경으로 환산한다.
+// (줌인하면 논리 반경이 작아져 촘촘한 획도 하나씩 지울 수 있다)
+const ERASER_SCREEN_RADIUS = 18;
 
 // 획 하나를 감싸는 사각형. 드래그 중 매 프레임 도는 선분 검사 전에 싼 비교로 먼저 걸러내려고 캐시해 둔다
 type StrokeBounds = { minX: number; minY: number; maxX: number; maxY: number };
@@ -158,9 +209,10 @@ function distToSegmentSq(px: number, py: number, ax: number, ay: number, bx: num
   return dx * dx + dy * dy;
 }
 
-// 터치 지점이 획에 닿았는지 — 획의 모든 선분 중 하나라도 임계 거리 안이면 hit
-function isStrokeHit(stroke: StrokeData, bounds: StrokeBounds, x: number, y: number): boolean {
-  const threshold = ERASER_RADIUS + stroke.size / 2;
+// 터치 지점이 획에 닿았는지 — 획의 모든 선분 중 하나라도 임계 거리 안이면 hit.
+// x,y와 radius는 전부 논리 단위 (호출부가 화면 좌표/반경을 환산해서 넘긴다)
+function isStrokeHit(stroke: StrokeData, bounds: StrokeBounds, x: number, y: number, radius: number): boolean {
+  const threshold = radius + stroke.size / 2;
   // 먼저 사각형으로 빠르게 거르기 — 대부분의 획은 여기서 비교 4번에 끝난다
   if (
     x < bounds.minX - threshold || x > bounds.maxX + threshold ||
@@ -234,6 +286,12 @@ function rowToCanvasItem(row: BoardItemRow): CanvasItem {
   if (row.type === 'stroke') return { ...base, type: 'stroke', stroke: row.data };
   if (row.type === 'text') return { ...base, type: 'text', text: row.data };
   return { ...base, type: row.type, media: row.data };
+}
+
+// 새 요소를 놓을 논리 좌표 — 캔버스 한가운데.
+// 프리셋마다 캔버스 비율이 달라서 고정 좌표를 쓰면 어떤 비율에선 구석에, 어떤 비율에선 화면 밖에 놓인다
+function centerPlacement(board: BoardSize, width: number, height: number) {
+  return { x: (board.width - width) / 2, y: (board.height - height) / 2 };
 }
 
 // 아이템의 x,y만 바꾼 새 아이템을 만든다 (이동 제스처용)
@@ -325,13 +383,17 @@ function hitTestItem(items: CanvasItem[], x: number, y: number): CanvasItem | nu
 // ── 선택된 아이템의 테두리 + 리사이즈/회전(+텍스트면 수정) 핸들 (Skia 캔버스 위에 얹는 RN 오버레이) ──
 // 복사/삭제/z-order는 여기가 아니라 길게 누르기 메뉴(ItemActionMenu)에 있다 —
 // 여기 남은 건 전부 "직접 조작" 핸들이고, 수정(연필)만 텍스트 편집기로 들어가는 진입로로 함께 둔다
+// box는 논리 좌표, 렌더는 화면 좌표 — view로 환산한다. 핸들 자체는 손가락 크기라 배율과 무관하게 고정 px.
+// 제스처의 translation도 화면 px라서 논리 델타로 쓰려면 scale로 나눠야 한다.
 function ItemHandles({
   box,
+  view,
   onLiveChange,
   onCommit,
   onEdit,
 }: {
   box: Box;
+  view: ViewTransform;
   onLiveChange: (next: Box) => void;
   onCommit: () => void;
   onEdit?: () => void;
@@ -346,8 +408,8 @@ function ItemHandles({
       if (!orig) return;
       const origCx = orig.x + orig.width / 2;
       const origCy = orig.y + orig.height / 2;
-      const cornerX = orig.x + orig.width + e.translationX;
-      const cornerY = orig.y + orig.height + e.translationY;
+      const cornerX = orig.x + orig.width + e.translationX / view.scale;
+      const cornerY = orig.y + orig.height + e.translationY / view.scale;
       const dx = cornerX - origCx;
       const dy = cornerY - origCy;
       const cos = Math.cos(-orig.rotation);
@@ -374,9 +436,10 @@ function ItemHandles({
       if (!orig) return;
       const origCx = orig.x + orig.width / 2;
       const origCy = orig.y + orig.height / 2;
-      const r = orig.height / 2 + ROTATE_GAP;
-      const handleX = origCx + r * Math.sin(orig.rotation) + e.translationX;
-      const handleY = origCy - r * Math.cos(orig.rotation) + e.translationY;
+      // ROTATE_GAP은 화면 px라 논리 반지름에 더하려면 환산해야 한다
+      const r = orig.height / 2 + ROTATE_GAP / view.scale;
+      const handleX = origCx + r * Math.sin(orig.rotation) + e.translationX / view.scale;
+      const handleY = origCy - r * Math.cos(orig.rotation) + e.translationY / view.scale;
       const rotation = Math.atan2(handleX - origCx, -(handleY - origCy));
       onLiveChange({ ...orig, rotation });
     })
@@ -385,19 +448,25 @@ function ItemHandles({
       onCommit();
     });
 
+  // 논리 → 화면. 회전은 배율과 무관하므로 각도는 그대로 쓴다
+  const sx = view.tx + box.x * view.scale;
+  const sy = view.ty + box.y * view.scale;
+  const sw = box.width * view.scale;
+  const sh = box.height * view.scale;
+
   return (
     <View
       pointerEvents="box-none"
       style={[
         styles.selectionBox,
-        { left: box.x, top: box.y, width: box.width, height: box.height, transform: [{ rotate: `${box.rotation}rad` }] },
+        { left: sx, top: sy, width: sw, height: sh, transform: [{ rotate: `${box.rotation}rad` }] },
       ]}
     >
       <GestureDetector gesture={resizePan}>
-        <View style={[styles.handle, { left: box.width - 11, top: box.height - 11 }]} />
+        <View style={[styles.handle, { left: sw - 11, top: sh - 11 }]} />
       </GestureDetector>
       <GestureDetector gesture={rotatePan}>
-        <View style={[styles.handle, styles.rotateHandle, { left: box.width / 2 - 11, top: -(ROTATE_GAP + 11) }]}>
+        <View style={[styles.handle, styles.rotateHandle, { left: sw / 2 - 11, top: -(ROTATE_GAP + 11) }]}>
           <FontAwesome name="repeat" size={11} color={colors.white} />
         </View>
       </GestureDetector>
@@ -476,11 +545,41 @@ export default function BoardEditorScreen() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const dragRef = useRef<{ tempId: string; itemId: string | null; origItem: CanvasItem } | null>(null);
 
-  // 길게 누르기로 연 액션 메뉴 — x,y는 요소 기준 캔버스 좌표이고, 실제 표시 위치는 렌더 시 캔버스 안으로 보정한다
+  // 길게 누르기로 연 액션 메뉴 — x,y는 요소 기준 논리 좌표이고, 표시 위치는 렌더 시 화면 좌표로 바꿔 보정한다
   const [menu, setMenu] = useState<{ tempId: string; x: number; y: number } | null>(null);
 
-  // 메뉴를 캔버스 안으로 보정하려면 실측 크기가 필요하다 (오버레이들의 좌표계 = styles.main 기준이라 여기서 잰다)
-  const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
+  // 캔버스를 그릴 화면 영역의 실측 크기 (오버레이들의 좌표계 = styles.main 기준이라 여기서 잰다)
+  const [viewport, setViewport] = useState({ width: 0, height: 0 });
+
+  // 이 보드의 고정 논리 캔버스 크기. 값이 올 때까지는 기본 프리셋(다이어리)으로 그린다 —
+  // 08_canvas_size.sql의 컬럼 default와 같은 값이라 잠깐 다른 비율이 보였다가 바뀌는 일이 거의 없다
+  const [board, setBoard] = useState<BoardSize>({
+    width: DEFAULT_CANVAS_PRESET.width,
+    height: DEFAULT_CANVAS_PRESET.height,
+  });
+
+  useEffect(() => {
+    if (id === 'new') return; // 아직 boards 행이 없는 임시 보드
+    supabase
+      .from('boards')
+      .select('canvas_width, canvas_height')
+      .eq('id', resolvedId)
+      .single()
+      .then(({ data }) => {
+        if (data?.canvas_width && data?.canvas_height) {
+          setBoard({ width: data.canvas_width, height: data.canvas_height });
+        }
+      });
+  }, [resolvedId]);
+
+  // 논리 캔버스를 화면에 얹는 변환. 여기 하나만 바꾸면 렌더/입력 전 지점이 따라온다 (STEP 2의 줌/팬 자리)
+  const view = useMemo(() => fitTransform(viewport, board), [viewport, board]);
+
+  // 화면 좌표 → 논리 좌표. 브러시·히트테스트·요소 배치·드래그 델타가 전부 이걸 통과해야 한다 —
+  // 한 군데라도 빠지면 그림이 엉뚱한 데 찍히거나 탭이 안 먹는 오프셋 버그가 난다
+  function toLogical(sx: number, sy: number) {
+    return { x: (sx - view.tx) / view.scale, y: (sy - view.ty) / view.scale };
+  }
 
   // 지우개로 지운 획들. items에서 바로 빼지 않는 이유: removeItem이 itemsRef에서 대상을 찾아 지우므로
   // 미리 빼면 no-op이 된다. 대신 렌더와 히트테스트에서만 제외해 화면에서는 즉시 사라지게 하고,
@@ -529,7 +628,7 @@ export default function BoardEditorScreen() {
   const [textEditTempId, setTextEditTempId] = useState<string | null>(null); // null이면 새로 추가
   const [draftContent, setDraftContent] = useState('');
   const [draftFontKey, setDraftFontKey] = useState<TextFontKey>('default');
-  const [draftFontSize, setDraftFontSize] = useState(28);
+  const [draftFontSize, setDraftFontSize] = useState(TEXT_SIZE_DEFAULT);
   const [draftColor, setDraftColor] = useState(PALETTE[0]);
 
   function openTextEditorCreate() {
@@ -539,7 +638,7 @@ export default function BoardEditorScreen() {
     setTextEditTempId(null);
     setDraftContent('');
     setDraftFontKey('default');
-    setDraftFontSize(28);
+    setDraftFontSize(TEXT_SIZE_DEFAULT);
     setDraftColor(PALETTE[0]);
     setTextEditorOpen(true);
   }
@@ -590,7 +689,7 @@ export default function BoardEditorScreen() {
     [items, erasing],
   );
 
-  const gridPath = useMemo(() => buildGridPath(), []);
+  const gridPath = useMemo(() => buildGridPath(board), [board]);
 
   // ── 마운트 시 board_items(획+사진+스티커+텍스트)에서 캔버스 항목 불러오기 ──
   useEffect(() => {
@@ -720,7 +819,10 @@ export default function BoardEditorScreen() {
   // ── 획 단위 지우개 ──────────────────────────────────────────
   // 터치 지점에 걸린 브러시 획을 찾아 "지워질 예정" 목록에 넣는다 (사진·스티커·텍스트는 대상 아님).
   // 여기서는 화면에서만 감추고, 실제 삭제는 손을 뗄 때 eraseFlush가 한다.
-  function eraseAt(x: number, y: number) {
+  // 인자는 화면 좌표 — 논리 좌표와 논리 반경으로 환산해서 검사한다
+  function eraseAt(screenX: number, screenY: number) {
+    const { x, y } = toLogical(screenX, screenY);
+    const radius = ERASER_SCREEN_RADIUS / view.scale;
     const hidden = erasedHiddenRef.current;
     const found: string[] = [];
     for (const it of itemsRef.current) {
@@ -728,7 +830,7 @@ export default function BoardEditorScreen() {
       if (hidden.has(it.tempId)) continue; // 이미 지운 획 — 다시 검사하지도, 중복 삭제하지도 않는다
       const bounds = strokeBoundsMap.get(it.tempId);
       if (!bounds) continue;
-      if (isStrokeHit(it.stroke, bounds, x, y)) {
+      if (isStrokeHit(it.stroke, bounds, x, y, radius)) {
         hidden.add(it.tempId);
         erasePendingRef.current.push(it.tempId);
         found.push(it.tempId);
@@ -772,7 +874,8 @@ export default function BoardEditorScreen() {
         return;
       }
       if (tool === 'select') {
-        const hit = hitTestItem(itemsRef.current, e.x, e.y);
+        const lp = toLogical(e.x, e.y);
+        const hit = hitTestItem(itemsRef.current, lp.x, lp.y);
         if (hit) {
           // 원인 추적용: 선택된 아이템의 itemId가 실제로 채워져 있는지 매번 확인
           console.log(`[realtime] 선택됨 — tempId=${hit.tempId} itemId=${hit.itemId} type=${hit.type}`);
@@ -785,10 +888,12 @@ export default function BoardEditorScreen() {
         return;
       }
       if (tool !== 'brush') return;
+      // 획은 논리 좌표로 쌓는다 — 저장되는 값이자 다른 기기가 그대로 받아 그리는 값
+      const lp = toLogical(e.x, e.y);
       const p = Skia.Path.Make();
-      p.moveTo(e.x, e.y);
+      p.moveTo(lp.x, lp.y);
       setActivePath(p);
-      activePointsRef.current = [{ x: e.x, y: e.y }];
+      activePointsRef.current = [{ x: lp.x, y: lp.y }];
     })
     .onUpdate((e) => {
       if (tool === 'eraser') {
@@ -800,17 +905,19 @@ export default function BoardEditorScreen() {
         if (!d) return;
         const origBox = getItemBox(d.origItem);
         if (!origBox) return;
-        const nx = origBox.x + e.translationX;
-        const ny = origBox.y + e.translationY;
+        // translation은 화면 px — 논리 델타로 환산해야 배율이 달라도 손가락을 그대로 따라온다
+        const nx = origBox.x + e.translationX / view.scale;
+        const ny = origBox.y + e.translationY / view.scale;
         // 60fps 로컬 렌더 + throttle된 서버 전송은 handleItemLiveChange가 공통으로 처리
         handleItemLiveChange(d.tempId, { ...origBox, x: nx, y: ny });
         return;
       }
       if (tool !== 'brush') return;
-      activePointsRef.current.push({ x: e.x, y: e.y });
+      const lp = toLogical(e.x, e.y);
+      activePointsRef.current.push({ x: lp.x, y: lp.y });
       setActivePath((prev) => {
         if (!prev) return prev;
-        prev.lineTo(e.x, e.y);
+        prev.lineTo(lp.x, lp.y);
         return prev.copy();
       });
     })
@@ -828,7 +935,11 @@ export default function BoardEditorScreen() {
             cancelThrottle();
             const origBox = getItemBox(d.origItem);
             if (origBox) {
-              const finalItem = withPosition(d.origItem, origBox.x + e.translationX, origBox.y + e.translationY);
+              const finalItem = withPosition(
+                d.origItem,
+                origBox.x + e.translationX / view.scale,
+                origBox.y + e.translationY / view.scale,
+              );
               const data = getPersistData(finalItem);
               if (data) {
                 markLocalSend(d.itemId);
@@ -879,12 +990,14 @@ export default function BoardEditorScreen() {
     .runOnJS(true)
     .onStart((e) => {
       if (tool !== 'select') return;
-      const hit = hitTestItem(itemsRef.current, e.x, e.y);
+      const lp = toLogical(e.x, e.y);
+      const hit = hitTestItem(itemsRef.current, lp.x, lp.y);
       if (!hit) return;
       const box = getItemBox(hit);
       if (!box) return; // 획은 선택 대상이 아님
       setSelectedId(hit.tempId);
-      setMenu({ tempId: hit.tempId, x: box.x, y: box.y + box.height + MENU_GAP });
+      // 요소 좌하단을 논리 좌표로 기억해 둔다 — 화면 간격(MENU_GAP)은 렌더할 때 화면 단위로 더한다
+      setMenu({ tempId: hit.tempId, x: box.x, y: box.y + box.height });
     });
 
   // pan과 동시 인식 — Exclusive로 묶으면 long-press가 판정될 때까지 드래그(와 붓 그리기)가 막힌다
@@ -1013,14 +1126,14 @@ export default function BoardEditorScreen() {
     const asset = result.assets[0];
 
     // 원본 비율을 유지하면서 캔버스에 적당히 들어오는 기본 크기로 배치
-    const maxSize = 220;
+    const maxSize = PHOTO_MAX_SIZE;
     const ratio = asset.width && asset.height ? asset.width / asset.height : 1;
     const width = ratio >= 1 ? maxSize : maxSize * ratio;
     const height = ratio >= 1 ? maxSize / ratio : maxSize;
 
     const tempId = `${Date.now()}-${Math.random()}`;
     // 업로드가 끝나기 전에도 로컬 파일 uri로 바로 캔버스에 그려서(낙관적 렌더) 기존 획 저장 방식과 동일하게 동작
-    const localMedia: MediaData = { source: asset.uri, x: 80, y: 160, width, height, rotation: 0 };
+    const localMedia: MediaData = { source: asset.uri, ...centerPlacement(board, width, height), width, height, rotation: 0 };
     // 업로드가 끝난 뒤가 아니라 지금(낙관적 배치 시점)의 맨 위 층으로 고정 — 화면에 보이는 순서와 저장되는 순서가 같아야 함
     const zIndex = topZIndex(itemsRef.current) + 1;
     setItems((prev) => sortByZ([...prev, { tempId, itemId: null, zIndex, type: 'photo', media: localMedia }]));
@@ -1047,7 +1160,7 @@ export default function BoardEditorScreen() {
   // ── 스티커 추가: 로컬 번들 이미지라 업로드 없이 바로 저장 ──
   async function handleAddSticker(stickerKey: string) {
     // 원본 비율을 유지하면서 배치 (정사각형으로 강제하면 잘려 보임)
-    const maxSize = 130;
+    const maxSize = STICKER_MAX_SIZE;
     let width = maxSize;
     let height = maxSize;
     const source = resolveSticker(stickerKey);
@@ -1065,7 +1178,7 @@ export default function BoardEditorScreen() {
       }
     }
 
-    const localMedia: MediaData = { source: stickerKey, x: 100, y: 180, width, height, rotation: 0 };
+    const localMedia: MediaData = { source: stickerKey, ...centerPlacement(board, width, height), width, height, rotation: 0 };
     const tempId = `${Date.now()}-${Math.random()}`;
     const zIndex = topZIndex(itemsRef.current) + 1;
     setItems((prev) => sortByZ([...prev, { tempId, itemId: null, zIndex, type: 'sticker', media: localMedia }]));
@@ -1104,11 +1217,14 @@ export default function BoardEditorScreen() {
       return;
     }
 
-    // 새 텍스트 추가 — 스티커처럼 업로드 없이 바로 저장
-    const newText: TextData = {
+    // 새 텍스트 추가 — 스티커처럼 업로드 없이 바로 저장.
+    // 텍스트는 width/height를 저장하지 않으므로 먼저 x,y 없이 만들어 박스를 추정한 뒤 가운데로 옮긴다
+    const draft: TextData = {
       content, fontFamily: draftFontKey, fontSize: draftFontSize, color: draftColor,
-      x: 100, y: 200, rotation: 0,
+      x: 0, y: 0, rotation: 0,
     };
+    const draftBox = estimateTextBox(draft);
+    const newText: TextData = { ...draft, ...centerPlacement(board, draftBox.width, draftBox.height) };
     const tempId = `${Date.now()}-${Math.random()}`;
     const zIndex = topZIndex(itemsRef.current) + 1;
     setItems((prev) => sortByZ([...prev, { tempId, itemId: null, zIndex, type: 'text', text: newText }]));
@@ -1175,7 +1291,7 @@ export default function BoardEditorScreen() {
     if (current.type === 'text') {
       const oldBox = estimateTextBox(current.text);
       const scale = oldBox.width > 0 ? nextBox.width / oldBox.width : 1;
-      const fontSize = Math.min(Math.max(current.text.fontSize * scale, 10), 140);
+      const fontSize = Math.min(Math.max(current.text.fontSize * scale, TEXT_SCALE_MIN), TEXT_SCALE_MAX);
       const scaled: TextData = { ...current.text, fontSize, rotation: nextBox.rotation };
       const newBox = estimateTextBox(scaled);
       const cx = nextBox.x + nextBox.width / 2;
@@ -1215,13 +1331,14 @@ export default function BoardEditorScreen() {
   const selectedItem = selectedId ? items.find((it) => it.tempId === selectedId) : undefined;
   const selectedBox = selectedItem ? getItemBox(selectedItem) : null;
 
-  // 메뉴 표시 위치 — 요소 기준 좌표를 캔버스 안쪽으로 밀어 넣는다(가장자리를 벗어나지 않게).
+  // 메뉴 표시 위치 — 요소 기준 논리 좌표를 화면 좌표로 바꾼 뒤 뷰포트 안쪽으로 밀어 넣는다.
+  // 메뉴 자체는 화면 크기(배율 무관)라 clamp도 화면 단위로 한다.
   // 메뉴가 떠 있는 사이 다른 참여자가 그 요소를 지웠으면(realtime DELETE) 메뉴도 띄우지 않는다
   const menuPos =
-    menu && canvasSize.width > 0 && items.some((it) => it.tempId === menu.tempId)
+    menu && viewport.width > 0 && items.some((it) => it.tempId === menu.tempId)
       ? {
-          left: clamp(menu.x, MENU_MARGIN, canvasSize.width - MENU_WIDTH - MENU_MARGIN),
-          top: clamp(menu.y, MENU_MARGIN, canvasSize.height - MENU_HEIGHT - MENU_MARGIN),
+          left: clamp(view.tx + menu.x * view.scale, MENU_MARGIN, viewport.width - MENU_WIDTH - MENU_MARGIN),
+          top: clamp(view.ty + menu.y * view.scale + MENU_GAP, MENU_MARGIN, viewport.height - MENU_HEIGHT - MENU_MARGIN),
         }
       : null;
 
@@ -1265,47 +1382,57 @@ export default function BoardEditorScreen() {
         {/* ══ 메인 (캔버스 + 플로팅 툴 레일 + 도구 시트) ═══════ */}
         <View
           style={styles.main}
-          onLayout={(e) => setCanvasSize({ width: e.nativeEvent.layout.width, height: e.nativeEvent.layout.height })}
+          onLayout={(e) => setViewport({ width: e.nativeEvent.layout.width, height: e.nativeEvent.layout.height })}
         >
 
-          {/* 드로잉 캔버스 (전체 폭) */}
+          {/* 드로잉 캔버스 — 뷰포트는 화면 전체, 그 안에 논리 캔버스를 fit 배율로 얹는다 */}
           <GestureDetector gesture={canvasGesture}>
             <Canvas style={styles.canvas}>
-              {/* 모눈 격자 배경 */}
-              <Path path={gridPath} color="#E4E9E4" style="stroke" strokeWidth={0.6} />
-
-              {/* 저장된 획+사진+스티커+텍스트를 z-order(zIndex 오름차순, 같으면 생성 순서)대로 렌더 */}
-              {renderedItems.map((it) => {
-                if (it.type === 'stroke') {
-                  return (
-                    <Path
-                      key={it.key}
-                      path={it.skPath}
-                      color={it.color}
-                      style="stroke"
-                      strokeWidth={it.size}
-                      strokeCap="round"
-                      strokeJoin="round"
-                    />
-                  );
-                }
-                if (it.type === 'text') {
-                  return <TextLayer key={it.key} text={it.text} />;
-                }
-                return <MediaLayer key={it.key} type={it.type} media={it.media} />;
-              })}
-
-              {/* 현재 그리는 중인 획 */}
-              {activePath && (
-                <Path
-                  path={activePath}
-                  color={brushColor}
-                  style="stroke"
-                  strokeWidth={brushSize}
-                  strokeCap="round"
-                  strokeJoin="round"
+              {/* 논리 좌표계 → 화면. 안쪽 요소는 전부 논리 좌표 그대로 그리면 된다.
+                  translate 후 scale 순서라 화면좌표 = t + logical * scale 이 되고, 입력 역변환(toLogical)과 짝이 맞는다 */}
+              <Group transform={[{ translateX: view.tx }, { translateY: view.ty }, { scale: view.scale }]}>
+                {/* 캔버스 경계 — 바깥 배경(styles.main)과 구분되게 흰 지면 + 테두리를 깐다.
+                    strokeWidth는 배율이 걸리므로 화면에서 대략 1px이 되도록 나눠준다 */}
+                <Rect x={0} y={0} width={board.width} height={board.height} color={colors.white} />
+                <Path path={gridPath} color="#E4E9E4" style="stroke" strokeWidth={GRID_LINE_WIDTH} />
+                <Rect
+                  x={0} y={0} width={board.width} height={board.height}
+                  color={colors.textLight} style="stroke" strokeWidth={1 / view.scale}
                 />
-              )}
+
+                {/* 저장된 획+사진+스티커+텍스트를 z-order(zIndex 오름차순, 같으면 생성 순서)대로 렌더 */}
+                {renderedItems.map((it) => {
+                  if (it.type === 'stroke') {
+                    return (
+                      <Path
+                        key={it.key}
+                        path={it.skPath}
+                        color={it.color}
+                        style="stroke"
+                        strokeWidth={it.size}
+                        strokeCap="round"
+                        strokeJoin="round"
+                      />
+                    );
+                  }
+                  if (it.type === 'text') {
+                    return <TextLayer key={it.key} text={it.text} />;
+                  }
+                  return <MediaLayer key={it.key} type={it.type} media={it.media} />;
+                })}
+
+                {/* 현재 그리는 중인 획 */}
+                {activePath && (
+                  <Path
+                    path={activePath}
+                    color={brushColor}
+                    style="stroke"
+                    strokeWidth={brushSize}
+                    strokeCap="round"
+                    strokeJoin="round"
+                  />
+                )}
+              </Group>
             </Canvas>
           </GestureDetector>
 
@@ -1313,6 +1440,7 @@ export default function BoardEditorScreen() {
           {tool === 'select' && selectedId && selectedBox && (
             <ItemHandles
               box={selectedBox}
+              view={view}
               onLiveChange={(next) => handleItemLiveChange(selectedId, next)}
               onCommit={() => handleItemCommit(selectedId)}
               onEdit={selectedItem?.type === 'text' ? () => openTextEditorEdit(selectedItem) : undefined}
@@ -1381,7 +1509,7 @@ export default function BoardEditorScreen() {
 
               <View style={styles.brushRow}>
                 <Text style={styles.sheetLabel}>브러시 크기</Text>
-                <Text style={styles.brushValue}>{brushSize}px</Text>
+                <Text style={styles.brushValue}>{SIZE_LABELS[brushIndex] ?? ''}</Text>
               </View>
               <View style={styles.brushTrack}>
                 <View style={[styles.brushFill, { width: `${brushPct}%` }]} />
@@ -1448,7 +1576,12 @@ export default function BoardEditorScreen() {
               <TextInput
                 style={[
                   styles.textDraftInput,
-                  { fontFamily: resolveRNFontFamily(draftFontKey), fontSize: Math.min(draftFontSize, 32), color: draftColor },
+                  {
+                    fontFamily: resolveRNFontFamily(draftFontKey),
+                    // draftFontSize는 논리 단위 — 입력칸 미리보기는 화면에 보일 대략적인 크기로 환산해 보여준다
+                    fontSize: clamp(draftFontSize * 0.36, 14, 32),
+                    color: draftColor,
+                  },
                 ]}
                 placeholder="문구를 입력하세요"
                 placeholderTextColor={colors.textLight}
@@ -1475,13 +1608,13 @@ export default function BoardEditorScreen() {
 
               <View style={styles.brushRow}>
                 <Text style={styles.sheetLabel}>크기</Text>
-                <Text style={styles.brushValue}>{draftFontSize}px</Text>
+                <Text style={styles.brushValue}>{Math.round((draftFontSize / TEXT_SIZE_DEFAULT) * 100)}%</Text>
               </View>
               <View style={styles.brushBtnRow}>
-                <Pressable style={styles.brushBtn} onPress={() => setDraftFontSize((s) => Math.max(12, s - 4))}>
+                <Pressable style={styles.brushBtn} onPress={() => setDraftFontSize((s) => Math.max(TEXT_SIZE_MIN, s - TEXT_SIZE_STEP))}>
                   <Text style={styles.brushBtnText}>작게</Text>
                 </Pressable>
-                <Pressable style={[styles.brushBtn, styles.brushBtnPrimary]} onPress={() => setDraftFontSize((s) => Math.min(72, s + 4))}>
+                <Pressable style={[styles.brushBtn, styles.brushBtnPrimary]} onPress={() => setDraftFontSize((s) => Math.min(TEXT_SIZE_MAX, s + TEXT_SIZE_STEP))}>
                   <Text style={[styles.brushBtnText, styles.brushBtnTextPrimary]}>크게</Text>
                 </Pressable>
               </View>
@@ -1579,7 +1712,8 @@ const styles = StyleSheet.create({
   colorDotSelected: { borderWidth: 2.5, borderColor: colors.textDark, transform: [{ scale: 1.15 }] },
 
   /* 캔버스 */
-  canvas: { flex: 1, backgroundColor: colors.white },
+  // 캔버스 '밖' 영역. 논리 지면은 흰색이라, 이 배경이 회색이어야 보드 경계가 눈에 보인다
+  canvas: { flex: 1, backgroundColor: colors.grayLine },
 
   /* 선택된 아이템 테두리 + 핸들 */
   selectionBox: {

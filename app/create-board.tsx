@@ -14,15 +14,22 @@ import {
 import { router, useLocalSearchParams } from 'expo-router';
 import FontAwesome from '@expo/vector-icons/FontAwesome';
 import { colors, radius, spacing } from '@/constants/theme';
+import { CANVAS_PRESETS, DEFAULT_CANVAS_PRESET } from '@/constants/canvasPresets';
 import { supabase } from '@/lib/supabase';
 import { formatDateLabel, todayISODate } from '@/utils/storage';
+
+// 프리셋 카드 안 미리보기의 최대 변 길이(px) — 비율은 이 안에서 긴 쪽을 맞춰 계산한다
+const PREVIEW_MAX = 52;
 
 // ── 메인 화면 ─────────────────────────────────────────────────
 export default function CreateBoardScreen() {
   const { groupId, date } = useLocalSearchParams<{ groupId?: string; date?: string }>();
   const [boardName, setBoardName] = useState('');
+  const [presetKey, setPresetKey] = useState(DEFAULT_CANVAS_PRESET.key);
   const [creating, setCreating] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const preset = CANVAS_PRESETS.find((p) => p.key === presetKey) ?? DEFAULT_CANVAS_PRESET;
 
   const canCreate = boardName.trim().length > 0 && !!groupId;
 
@@ -55,6 +62,9 @@ export default function CreateBoardScreen() {
         group_id: groupId,
         created_by: userId,
         board_date: date ?? todayISODate(),
+        // 비율 이름이 아니라 실제 논리 크기로 저장 — 생성 후에는 바꿀 수 없다
+        canvas_width: preset.width,
+        canvas_height: preset.height,
       })
       .select()
       .single();
@@ -120,6 +130,42 @@ export default function CreateBoardScreen() {
             />
             <Text style={styles.counter}>{boardName.length}/30</Text>
           </View>
+        </View>
+
+        {/* ── 캔버스 크기(용도) ───────────────────────────── */}
+        <View style={styles.fieldBlock}>
+          <Text style={styles.fieldLabel}>보드 크기</Text>
+          <View style={styles.presetRow}>
+            {CANVAS_PRESETS.map((p) => {
+              const active = p.key === presetKey;
+              // 비율대로 미리보기 — 긴 쪽을 PREVIEW_MAX에 맞추고 짧은 쪽을 비례 계산
+              const tall = p.height >= p.width;
+              const previewW = tall ? PREVIEW_MAX * (p.width / p.height) : PREVIEW_MAX;
+              const previewH = tall ? PREVIEW_MAX : PREVIEW_MAX * (p.height / p.width);
+              return (
+                <Pressable
+                  key={p.key}
+                  style={[styles.presetCard, active && styles.presetCardActive]}
+                  onPress={() => setPresetKey(p.key)}
+                >
+                  <View style={styles.presetPreviewBox}>
+                    <View
+                      style={[
+                        styles.presetPreview,
+                        { width: previewW, height: previewH },
+                        active && styles.presetPreviewActive,
+                      ]}
+                    />
+                  </View>
+                  <Text style={[styles.presetLabel, active && styles.presetLabelActive]}>{p.label}</Text>
+                  <Text style={styles.presetRatio}>{p.ratioLabel}</Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          <Text style={styles.presetHint}>
+            {preset.width} × {preset.height} · {preset.hint} — 만든 뒤에는 바꿀 수 없어요
+          </Text>
         </View>
 
         {errorMsg ? <Text style={styles.errorText}>{errorMsg}</Text> : null}
@@ -201,6 +247,33 @@ const styles = StyleSheet.create({
   /* 공통 필드 */
   fieldBlock: { gap: spacing.sm },
   fieldLabel: { fontSize: 14, fontWeight: '700', color: colors.textDark },
+
+  /* 캔버스 크기 프리셋 카드 */
+  presetRow: { flexDirection: 'row', gap: spacing.sm },
+  presetCard: {
+    flex: 1,
+    alignItems: 'center',
+    gap: 2,
+    paddingVertical: spacing.md,
+    borderRadius: radius.md,
+    borderWidth: 1.4,
+    borderColor: colors.grayLine,
+    backgroundColor: colors.white,
+  },
+  presetCardActive: { borderColor: colors.primaryDark, backgroundColor: colors.bgSoft },
+  // 비율이 달라도 카드 높이가 흔들리지 않게 미리보기 자리를 고정한다
+  presetPreviewBox: { height: PREVIEW_MAX, justifyContent: 'center', marginBottom: spacing.xs },
+  presetPreview: {
+    borderRadius: 3,
+    borderWidth: 1.4,
+    borderColor: colors.textLight,
+    backgroundColor: colors.grayBg,
+  },
+  presetPreviewActive: { borderColor: colors.primaryDark, backgroundColor: colors.white },
+  presetLabel: { fontSize: 13, fontWeight: '700', color: colors.textSub },
+  presetLabelActive: { color: colors.primaryDark },
+  presetRatio: { fontSize: 11, color: colors.textLight },
+  presetHint: { fontSize: 11.5, color: colors.textLight },
 
   /* 텍스트 입력 */
   inputWrap: {
