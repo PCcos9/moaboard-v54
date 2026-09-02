@@ -131,18 +131,42 @@ type BoardSize = { width: number; height: number };
 // STEP 2(줌/팬)에서 scale/tx/ty가 제스처로 움직이게 되며, 좌표 변환 코드는 그대로 쓴다
 type ViewTransform = { scale: number; tx: number; ty: number };
 
-// 캔버스를 뷰포트에 맞추는 배율과 가운데 정렬 오프셋.
-// 기본은 폭 맞춤(fit-to-width)이지만, 세로가 넘치면 높이 기준으로 낮춰 잡는다 —
-// 아직 팬이 없어서(STEP 2) 화면 밖으로 나간 부분에 손이 닿지 않기 때문.
-// 일반적인 폰 비율에서 다이어리·정사각은 폭 맞춤이 그대로 선택되고, 스토리(9:16)만 높이에 걸린다.
-function fitTransform(viewport: { width: number; height: number }, board: BoardSize): ViewTransform {
-  if (viewport.width === 0 || viewport.height === 0) return { scale: 1, tx: 0, ty: 0 };
-  const scale = Math.min(viewport.width / board.width, viewport.height / board.height);
+type Viewport = { width: number; height: number };
+
+// 줌 한계는 fit 배율 대비 배수다. 절대값으로 두면 캔버스 크기·기기 화면에 따라 의미가 달라진다
+// (폭 1080 캔버스의 fit 배율은 폰에서 0.36 근처라, 절대 0.5x는 오히려 확대가 돼버린다)
+const ZOOM_MIN = 0.5;
+const ZOOM_MAX = 5;
+
+// 더블탭 한 단계 확대 배수, 그리고 "이미 확대된 상태"로 보고 fit으로 되돌릴 기준
+const DOUBLE_TAP_ZOOM = 2;
+const ZOOMED_IN_EPSILON = 1.05;
+
+// 캔버스가 뷰포트 밖으로 완전히 벗어나지 않게 위치를 잡는다.
+// 축소돼서 뷰포트보다 작은 축은 가운데 정렬, 확대돼서 큰 축은 가장자리가 안으로 들어오지 않게 clamp.
+// 배율을 바꾸는 모든 경로(핀치·더블탭·fit)가 마지막에 이걸 통과한다
+function clampView(v: ViewTransform, viewport: Viewport, board: BoardSize): ViewTransform {
+  const w = board.width * v.scale;
+  const h = board.height * v.scale;
   return {
-    scale,
-    tx: (viewport.width - board.width * scale) / 2,
-    ty: (viewport.height - board.height * scale) / 2,
+    scale: v.scale,
+    tx: w <= viewport.width ? (viewport.width - w) / 2 : clamp(v.tx, viewport.width - w, 0),
+    ty: h <= viewport.height ? (viewport.height - h) / 2 : clamp(v.ty, viewport.height - h, 0),
   };
+}
+
+// 초기(그리고 더블탭 리셋) 배율 — 폭 맞춤.
+// 세로가 넘치면 clampView가 위쪽에 붙여주고, 넘친 부분은 팬으로 닿는다.
+// 폭 맞춤이라 어느 프리셋이든 "1x = 폭을 꽉 채운 상태"가 되고 줌 한계도 여기를 기준으로 잡힌다
+function fitTransform(viewport: Viewport, board: BoardSize): ViewTransform {
+  if (viewport.width === 0 || viewport.height === 0) return { scale: 1, tx: 0, ty: 0 };
+  return clampView({ scale: viewport.width / board.width, tx: 0, ty: 0 }, viewport, board);
+}
+
+// 화면 좌표 → 논리 좌표. 제스처 콜백은 렌더 클로저가 아니라 스냅샷을 기준으로 계산해야 해서
+// view를 인자로 받는 형태로 따로 둔다
+function screenToLogical(v: ViewTransform, sx: number, sy: number) {
+  return { x: (sx - v.tx) / v.scale, y: (sy - v.ty) / v.scale };
 }
 
 // ── 모눈 격자 경로 (논리 좌표, 캔버스 안쪽만) ─────────────────
@@ -572,13 +596,24 @@ export default function BoardEditorScreen() {
       });
   }, [resolvedId]);
 
-  // 논리 캔버스를 화면에 얹는 변환. 여기 하나만 바꾸면 렌더/입력 전 지점이 따라온다 (STEP 2의 줌/팬 자리)
-  const view = useMemo(() => fitTransform(viewport, board), [viewport, board]);
+  // 이 보드를 뷰포트에 딱 맞춘 상태 — 줌 한계와 더블탭 리셋의 기준점
+  const fit = useMemo(() => fitTransform(viewport, board), [viewport, board]);
+
+  // 논리 캔버스를 화면에 얹는 변환. 렌더와 입력이 전부 이 하나를 본다.
+  // 기기별 개인 뷰 상태라서 Supabase realtime으로 내보내지 않는다 — 내 배율과 친구 배율은 따로 놀아야 정상
+  const [view, setView] = useState<ViewTransform>({ scale: 1, tx: 0, ty: 0 });
+
+  // 뷰포트나 보드 크기가 정해지거나 바뀌면(최초 레이아웃, 보드 로드, 화면 회전) fit 상태로 돌린다
+  useEffect(() => { setView(fit); }, [fit]);
+
+  // 제스처 콜백이 "지금" 값을 동기적으로 읽어야 해서 ref로도 들고 있는다
+  const viewRef = useRef(view);
+  useEffect(() => { viewRef.current = view; }, [view]);
 
   // 화면 좌표 → 논리 좌표. 브러시·히트테스트·요소 배치·드래그 델타가 전부 이걸 통과해야 한다 —
   // 한 군데라도 빠지면 그림이 엉뚱한 데 찍히거나 탭이 안 먹는 오프셋 버그가 난다
   function toLogical(sx: number, sy: number) {
-    return { x: (sx - view.tx) / view.scale, y: (sy - view.ty) / view.scale };
+    return screenToLogical(view, sx, sy);
   }
 
   // 지우개로 지운 획들. items에서 바로 빼지 않는 이유: removeItem이 itemsRef에서 대상을 찾아 지우므로
@@ -850,6 +885,20 @@ export default function BoardEditorScreen() {
   // removeItem의 로컬 제거는 filter라 순서를 바꾸지 않으므로 zIndex 정렬 불변식도 그대로 유지된다.
   // 감춤 해제는 각 획이 실제로 처리된 뒤에 하나씩 — 한꺼번에 풀면 아직 안 지워진 획들이 잠깐 되살아나 깜빡인다.
   // (삭제가 실패해 removeItem이 롤백한 경우엔 이 시점에 다시 보이는 게 맞다)
+  // 지우기를 확정하지 않고 되돌린다 — 두 번째 손가락이 올라와 이 제스처가 줌/팬에 자리를 내줄 때 쓴다.
+  // 감춘 것만 되살리고 삭제 요청은 보내지 않는다 (아직 아무것도 안 보냈으므로 서버 정리도 필요 없다)
+  function eraseCancel() {
+    const ids = erasePendingRef.current;
+    if (ids.length === 0) return;
+    erasePendingRef.current = [];
+    for (const tempId of ids) erasedHiddenRef.current.delete(tempId);
+    setErasing((prev) => {
+      const next = new Set(prev);
+      for (const tempId of ids) next.delete(tempId);
+      return next;
+    });
+  }
+
   async function eraseFlush() {
     const ids = erasePendingRef.current;
     if (ids.length === 0) return;
@@ -866,8 +915,10 @@ export default function BoardEditorScreen() {
   }
 
   // ── Pan 제스처 (기존 드로잉 로직 유지 + select 도구일 때 아이템 이동 추가) ──
+  // maxPointers(1): 두 손가락이 올라오면 이 제스처는 빠지고 줌/팬 쪽이 받는다
   const pan = Gesture.Pan()
     .runOnJS(true)
+    .maxPointers(1)
     .onBegin((e) => {
       if (tool === 'eraser') {
         eraseAt(e.x, e.y); // 탭만 해도 그 자리의 획이 지워지도록 시작 지점부터 검사
@@ -976,9 +1027,18 @@ export default function BoardEditorScreen() {
       activePointsRef.current = [];
       setActivePath(null);
     })
-    // onEnd는 pan이 활성화된 경우에만 불린다 — 제자리 탭으로 지웠을 때도 삭제가 확정되도록 여기서 flush한다
+    // 두 번째 손가락이 올라오면 이 제스처는 취소되고 줌/팬이 받는다. onBegin에서 이미 감춘 획이 있으면
+    // 삭제하지 않고 되돌린다 — 안 그러면 지우개 모드에서 두 손가락 줌을 할 때마다
+    // 첫 손가락이 닿았던 획이 딸려 지워진다
+    .onTouchesDown((e) => {
+      if (e.numberOfTouches > 1) eraseCancel();
+    })
+    // onEnd는 pan이 활성화된 경우에만 불린다 — 제자리 탭으로 지웠을 때도 삭제가 확정되도록 여기서 flush한다.
+    // 위에서 취소됐으면 모아둔 게 비어 있어 이 호출은 아무것도 하지 않는다
     .onFinalize(() => {
       if (tool === 'eraser') eraseFlush();
+      // 그리다가 두 손가락으로 넘어가 취소된 경우 그리던 획이 화면에 남지 않게 정리한다
+      if (tool === 'brush') setActivePath(null);
     });
 
   // ── LongPress 제스처 (요소 위에서 길게 누르면 액션 메뉴) ──
@@ -1000,8 +1060,110 @@ export default function BoardEditorScreen() {
       setMenu({ tempId: hit.tempId, x: box.x, y: box.y + box.height });
     });
 
-  // pan과 동시 인식 — Exclusive로 묶으면 long-press가 판정될 때까지 드래그(와 붓 그리기)가 막힌다
-  const canvasGesture = Gesture.Simultaneous(pan, longPress);
+  // ── 줌/팬 (두 손가락) ───────────────────────────────────────
+  // 핀치와 두 손가락 팬은 동시에 인식되므로 각자 setView를 하면 서로 덮어쓴다.
+  // 그래서 제스처 시작 시점의 기준(start/focal/anchor)을 한 번만 잡아두고, 각 제스처는
+  // 자기 몫(배율 / 이동량)만 ref에 적어 넣은 뒤 applyViewGesture가 둘을 합쳐 한 번에 반영한다.
+  const viewGestureRef = useRef<{
+    start: ViewTransform;
+    focal: { x: number; y: number };
+    anchor: { x: number; y: number }; // 초점 아래의 논리 좌표 — 확대/축소해도 이 점이 화면에서 안 움직여야 한다
+  } | null>(null);
+  const pinchScaleRef = useRef(1);
+  const twoPanDeltaRef = useRef({ x: 0, y: 0 });
+  const pinchOnRef = useRef(false);
+  const twoPanOnRef = useRef(false);
+
+  // 먼저 활성화된 쪽이 기준을 잡는다 (핀치와 팬이 거의 동시에 들어오므로 한쪽만)
+  function beginViewGesture(focalX: number, focalY: number) {
+    if (viewGestureRef.current) return;
+    const start = viewRef.current;
+    viewGestureRef.current = {
+      start,
+      focal: { x: focalX, y: focalY },
+      anchor: screenToLogical(start, focalX, focalY),
+    };
+    pinchScaleRef.current = 1;
+    twoPanDeltaRef.current = { x: 0, y: 0 };
+  }
+
+  // 두 제스처가 모두 끝나야 기준을 버린다 — 한쪽이 먼저 끝났다고 지우면 남은 쪽 계산이 깨진다
+  function releaseViewGesture() {
+    if (!pinchOnRef.current && !twoPanOnRef.current) viewGestureRef.current = null;
+  }
+
+  function applyViewGesture() {
+    const g = viewGestureRef.current;
+    if (!g) return;
+    const scale = clamp(g.start.scale * pinchScaleRef.current, fit.scale * ZOOM_MIN, fit.scale * ZOOM_MAX);
+    const d = twoPanDeltaRef.current;
+    // 초점 아래 논리 좌표(anchor)가 화면에서 제자리에 있도록 t를 다시 잡는다.
+    // 이걸 안 하면 항상 좌상단 기준으로 확대돼 손가락 사이 지점이 튄다
+    setView(clampView({
+      scale,
+      tx: g.focal.x + d.x - g.anchor.x * scale,
+      ty: g.focal.y + d.y - g.anchor.y * scale,
+    }, viewport, board));
+  }
+
+  // 배율은 활성화 시점 대비로 센다 — onStart의 e.scale이 이미 1이 아닐 수 있다
+  const pinchBaseRef = useRef(1);
+  const pinch = Gesture.Pinch()
+    .runOnJS(true)
+    .onStart((e) => {
+      pinchOnRef.current = true;
+      pinchBaseRef.current = e.scale || 1;
+      beginViewGesture(e.focalX, e.focalY);
+    })
+    .onUpdate((e) => {
+      pinchScaleRef.current = e.scale / pinchBaseRef.current;
+      applyViewGesture();
+    })
+    .onFinalize(() => { pinchOnRef.current = false; releaseViewGesture(); });
+
+  // 이동량도 활성화 시점 대비로 센다 — translation은 첫 터치부터 누적돼 있어서 그대로 쓰면 튄다
+  const twoPanBaseRef = useRef({ x: 0, y: 0 });
+  const twoFingerPan = Gesture.Pan()
+    .runOnJS(true)
+    .minPointers(2)
+    .maxPointers(2)
+    .onStart((e) => {
+      twoPanOnRef.current = true;
+      twoPanBaseRef.current = { x: e.translationX, y: e.translationY };
+      beginViewGesture(e.x, e.y);
+    })
+    .onUpdate((e) => {
+      twoPanDeltaRef.current = {
+        x: e.translationX - twoPanBaseRef.current.x,
+        y: e.translationY - twoPanBaseRef.current.y,
+      };
+      applyViewGesture();
+    })
+    .onFinalize(() => { twoPanOnRef.current = false; releaseViewGesture(); });
+
+  // 더블탭: 확대돼 있으면 fit으로 리셋, 아니면 탭 지점 기준 한 단계 확대.
+  // 지우개 모드에서는 제외한다 — 한 손가락 탭이 곧 삭제라, 두 번 탭하면 지워놓고 줌까지 하게 된다
+  const doubleTap = Gesture.Tap()
+    .numberOfTaps(2)
+    .runOnJS(true)
+    .onEnd((e) => {
+      if (tool === 'eraser') return;
+      const cur = viewRef.current;
+      if (cur.scale > fit.scale * ZOOMED_IN_EPSILON) {
+        setView(fit);
+        return;
+      }
+      const scale = clamp(fit.scale * DOUBLE_TAP_ZOOM, fit.scale * ZOOM_MIN, fit.scale * ZOOM_MAX);
+      const a = screenToLogical(cur, e.x, e.y);
+      setView(clampView({ scale, tx: e.x - a.x * scale, ty: e.y - a.y * scale }, viewport, board));
+    });
+
+  // 한 손가락 묶음은 서로 동시 인식(Exclusive로 묶으면 long-press 판정 전까지 드래그·그리기가 막힌다).
+  // 한 손가락과 두 손가락은 Race — 먼저 활성화된 쪽만 산다. 그리는 도중 손가락을 얹어도 줌으로 새지 않고,
+  // 반대로 두 손가락으로 시작하면 그리기가 끼어들지 않는다
+  const oneFingerGesture = Gesture.Simultaneous(pan, longPress, doubleTap);
+  const twoFingerGesture = Gesture.Simultaneous(pinch, twoFingerPan);
+  const canvasGesture = Gesture.Race(oneFingerGesture, twoFingerGesture);
 
   // 도구가 바뀌거나 선택이 풀리면(빈 곳 탭 / 삭제) 메뉴도 같이 닫는다
   useEffect(() => {
@@ -1382,7 +1544,11 @@ export default function BoardEditorScreen() {
         {/* ══ 메인 (캔버스 + 플로팅 툴 레일 + 도구 시트) ═══════ */}
         <View
           style={styles.main}
-          onLayout={(e) => setViewport({ width: e.nativeEvent.layout.width, height: e.nativeEvent.layout.height })}
+          // 같은 크기로 다시 불려도 새 객체를 넣지 않는다 — fit 리셋 useEffect가 도로 돌아 줌이 풀린다
+          onLayout={(e) => {
+            const { width, height } = e.nativeEvent.layout;
+            setViewport((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+          }}
         >
 
           {/* 드로잉 캔버스 — 뷰포트는 화면 전체, 그 안에 논리 캔버스를 fit 배율로 얹는다 */}
