@@ -40,6 +40,7 @@ import {
   type BoardItemRow,
 } from '@/lib/boardItems';
 import { uploadBoardPhoto } from '@/lib/boardPhotos';
+import { useBoardPresence, displayNameFromEmail, type PresencePeer } from '@/lib/boardPresence';
 import { STICKER_CATEGORIES, resolveSticker } from '@/assets/stickers/manifest';
 import { TEXT_FONTS, resolveTextFont, resolveRNFontFamily, type TextFontKey } from '@/constants/textFonts';
 import { type StrokeData, todayLabel } from '@/utils/storage';
@@ -503,6 +504,62 @@ function ItemHandles({
   );
 }
 
+// ── 다른 참여자가 선택 중인 요소 표시 (읽기 전용 오버레이) ──────────────
+// 내 선택(ItemHandles)은 점선 + 조작 핸들, 남의 선택은 그 사람 색 실선 + 이름표로 구분한다.
+// presence는 board_items 행 id로 실려 오므로 tempId가 아니라 itemId로 찾아야 한다.
+// 획(stroke)은 getItemBox가 박스를 못 내주므로 빠진다 — 내 선택도 같은 이유로 핸들이 안 붙으니 동작은 일관된다.
+function PeerSelectionBoxes({
+  items,
+  peers,
+  view,
+}: {
+  items: CanvasItem[];
+  peers: Map<string, PresencePeer>;
+  view: ViewTransform;
+}) {
+  const boxes: { itemId: string; peer: PresencePeer; box: Box }[] = [];
+  for (const [itemId, peer] of peers) {
+    // presence가 realtime INSERT보다 먼저 도착했거나 이미 지워진 요소일 수 있다
+    const item = items.find((it) => it.itemId === itemId);
+    if (!item) continue;
+    const box = getItemBox(item);
+    if (!box) continue;
+    boxes.push({ itemId, peer, box });
+  }
+  if (boxes.length === 0) return null;
+
+  return (
+    <>
+      {boxes.map(({ itemId, peer, box }) => {
+        // 논리 → 화면. ItemHandles와 같은 환산이라 줌/팬 중에도 요소에 붙어 따라간다
+        const sx = view.tx + box.x * view.scale;
+        const sy = view.ty + box.y * view.scale;
+        const sw = box.width * view.scale;
+        const sh = box.height * view.scale;
+        return (
+          <View
+            key={itemId}
+            // 남의 선택은 조작 대상이 아니다 — 내 터치를 가로채면 그 요소를 아예 못 집게 된다
+            pointerEvents="none"
+            style={[
+              styles.peerBox,
+              {
+                left: sx, top: sy, width: sw, height: sh,
+                borderColor: peer.color,
+                transform: [{ rotate: `${box.rotation}rad` }],
+              },
+            ]}
+          >
+            <View style={[styles.peerLabel, { backgroundColor: peer.color }]}>
+              <Text style={styles.peerLabelText} numberOfLines={1}>{peer.displayName}</Text>
+            </View>
+          </View>
+        );
+      })}
+    </>
+  );
+}
+
 // ── 길게 누르기로 뜨는 액션 메뉴 (복사/삭제/맨 앞으로/맨 뒤로) ──
 // 위치는 호출부에서 캔버스 안쪽으로 보정(clamp)한 값을 그대로 받는다
 function ItemActionMenu({
@@ -626,11 +683,32 @@ export default function BoardEditorScreen() {
 
   // 현재 로그인한 유저 id (board_items.author_id로 씀, realtime INSERT에서 내가 만든 것 걸러내는 데도 씀)
   const authorIdRef = useRef<string | null>(null);
+  // presence는 userId를 채널 키로 쓰고 표시 이름도 실어 보내야 해서, ref와 별개로 state로도 들고 있는다
+  // (ref만으로는 auth가 풀린 시점에 리렌더가 안 일어나 presence 구독이 시작되지 않는다)
+  const [me, setMe] = useState<{ userId: string; displayName: string } | null>(null);
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => {
-      authorIdRef.current = data.session?.user.id ?? null;
+      const user = data.session?.user;
+      authorIdRef.current = user?.id ?? null;
+      if (user) setMe({ userId: user.id, displayName: displayNameFromEmail(user.email) });
     });
   }, []);
+
+  // ── 실시간 선택 표시 (presence) ────────────────────────────
+  // 로컬 선택은 tempId로 관리하지만, 남의 화면에서 같은 요소를 가리키려면 board_items 행 id여야 한다.
+  // 아직 insert 응답을 못 받은 요소(itemId 없음)는 남에게 보이지도 않으므로 방송하지 않는다
+  const selectedItemIdForPresence =
+    (selectedId ? items.find((it) => it.tempId === selectedId)?.itemId : null) ?? null;
+
+  // 선택이 바뀌는 모든 경로가 setSelectedId 하나를 거치므로, 여기 파생값만 물려두면
+  // 선택/교체/해제/삭제가 전부 자동으로 방송된다 (경로마다 track을 부를 필요 없음)
+  const otherSelections = useBoardPresence({
+    boardId: resolvedId,
+    userId: me?.userId ?? null,
+    displayName: me?.displayName ?? '',
+    selectedItemId: selectedItemIdForPresence,
+    enabled: id !== 'new', // 아직 boards 행이 없는 임시 보드는 같이 볼 사람도 없다
+  });
 
   // itemId별로 내가 방금 UPDATE를 보낸 시각 — realtime UPDATE echo(내가 보낸 게 그대로 되돌아온 것) 억제용
   // board_items.author_id는 그 행을 "누가 만들었는지"(고정값)라서 UPDATE는 author_id로 내 것 여부를 못 가른다
@@ -1602,6 +1680,10 @@ export default function BoardEditorScreen() {
             </Canvas>
           </GestureDetector>
 
+          {/* 다른 참여자가 선택 중인 요소 (내 도구와 무관하게 항상 보인다 — 남이 잡고 있다는 사실은
+              내가 브러시를 쥐고 있든 아니든 알아야 하는 정보다). 내 핸들보다 먼저 그려 아래에 깔린다 */}
+          <PeerSelectionBoxes items={items} peers={otherSelections} view={view} />
+
           {/* 선택된 아이템의 테두리 + 리사이즈/회전(+텍스트면 수정) 핸들 (select 도구일 때만) */}
           {tool === 'select' && selectedId && selectedBox && (
             <ItemHandles
@@ -1886,6 +1968,19 @@ const styles = StyleSheet.create({
     position: 'absolute',
     borderWidth: 1.5, borderColor: colors.primaryDark, borderStyle: 'dashed',
   },
+  // 남의 선택 — 실선으로 내 점선과 구분한다. borderColor는 그 사람 색으로 렌더에서 덮어쓴다
+  peerBox: {
+    position: 'absolute',
+    borderWidth: 1.5,
+  },
+  // 이름표는 테두리 바깥 위쪽에 붙인다 (박스 안에 넣으면 작은 요소에서 내용물을 가린다)
+  peerLabel: {
+    position: 'absolute', top: -16, left: -1.5,
+    paddingHorizontal: 5, paddingVertical: 1,
+    borderRadius: radius.sm,
+    maxWidth: 120,
+  },
+  peerLabelText: { color: colors.white, fontSize: 10, fontWeight: '700' },
   handle: {
     position: 'absolute', width: 22, height: 22, borderRadius: 11,
     backgroundColor: colors.white, borderWidth: 2, borderColor: colors.primaryDark,
